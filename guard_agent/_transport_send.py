@@ -49,7 +49,6 @@ class TransportSendMixin(TransportDispatchMixin):
     logger: logging.Logger
     _held_rules: DynamicRules | None
     _held_rules_etag: str | None
-    items_dropped_permanently: int = 0
     batches_refused_for_quota: int = 0
     _encryption_config_reported: bool = False
 
@@ -301,15 +300,9 @@ class TransportSendMixin(TransportDispatchMixin):
         try:
             prepared = await self._prepare_encrypted_post(endpoint, data)
         except SerializationError as e:
-            # The envelope carries only the ciphertext and scalar ids, so no
-            # single event can be isolated: the whole batch is dropped.
-            events = data.get("events")
-            metrics = data.get("metrics")
-            total = (len(events) if isinstance(events, list) else 0) + (
-                len(metrics) if isinstance(metrics, list) else 0
+            return await self._send_after_unserializable(
+                endpoint, data, data_type, limiter, e
             )
-            self._drop_unserializable_batch(endpoint, data_type, e, total)
-            return True
         except EncryptionError as e:
             self._abort_failed_preparation(endpoint, data_type, e)
             return False
@@ -329,6 +322,29 @@ class TransportSendMixin(TransportDispatchMixin):
             self._prepared_encrypted_posts.pop(id(data), None)
 
         return False
+
+    async def _send_after_unserializable(
+        self,
+        endpoint: str,
+        data: Mapping[str, object],
+        data_type: str,
+        limiter: RateLimiter,
+        error: SerializationError,
+    ) -> bool:
+        """Drop the poison events and send the rest, or drop the whole batch."""
+        if self._drop_unserializable_events_in_place(data):
+            if not (data.get("events") or data.get("metrics")):
+                return True
+            return await self._send_with_retry(endpoint, data, data_type, limiter)
+        # No single event is to blame (the envelope itself failed), so the
+        # whole batch is dropped.
+        events = data.get("events")
+        metrics = data.get("metrics")
+        total = (len(events) if isinstance(events, list) else 0) + (
+            len(metrics) if isinstance(metrics, list) else 0
+        )
+        self._drop_unserializable_batch(endpoint, data_type, error, total)
+        return True
 
     def _abort_failed_preparation(
         self, endpoint: str, data_type: str, error: Exception

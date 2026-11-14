@@ -277,3 +277,61 @@ async def test_a_401_on_the_rules_fetch_is_not_retried(
     assert await handler.transport.fetch_dynamic_rules() is None
 
     assert state.hits == 1
+
+
+def _error_texts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "GET"])
+async def test_401_log_names_what_was_refused_and_is_not_repeated_as_unexpected(
+    ingest: tuple[Ingest, int],
+    agent: tuple[GuardAgentHandler, list[tuple[str, BaseException]]],
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+) -> None:
+    state, _port = ingest
+    handler, _errors = agent
+    state.status = 401
+    state.body = json.dumps({"detail": "Invalid API key"}).encode()
+
+    with caplog.at_level("INFO", logger="guard_agent"):
+        if method == "POST":
+            await handler.send_event(_event())
+            await _flush(handler)
+        else:
+            assert await handler.transport.fetch_dynamic_rules() is None
+
+    refused = "the batch" if method == "POST" else "the rules fetch"
+    texts = _error_texts(caplog)
+    assert len(texts) == 1
+    assert f'Invalid API key"}}; dropping {refused}, later requests' in texts[0]
+    assert not any("Unexpected error" in t for t in texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "GET"])
+async def test_403_log_names_what_was_refused_and_is_not_repeated_as_unexpected(
+    ingest: tuple[Ingest, int],
+    agent: tuple[GuardAgentHandler, list[tuple[str, BaseException]]],
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+) -> None:
+    state, _port = ingest
+    handler, _errors = agent
+    state.status = 403
+    state.body = json.dumps({"detail": _ALLOWLIST}).encode()
+
+    with caplog.at_level("INFO", logger="guard_agent"):
+        if method == "POST":
+            await handler.send_event(_event())
+            await _flush(handler)
+        else:
+            assert await handler.transport.fetch_dynamic_rules() is None
+
+    refused = "the batch" if method == "POST" else "the rules fetch"
+    texts = _error_texts(caplog)
+    assert len(texts) == 1
+    assert f"refused {refused}: " in texts[0]
+    assert not any("Unexpected error" in t for t in texts)

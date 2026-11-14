@@ -42,10 +42,10 @@ def _posted_events(client: AsyncMock) -> list[dict[str, Any]]:
     return events
 
 
+@pytest.mark.usefixtures("fresh_agent_singleton")
 @pytest.mark.asyncio
 async def test_event_attribution_metadata_reaches_the_wire_unchanged(
     agent_config: AgentConfig,
-    fresh_agent_singleton: None,
 ) -> None:
     handler = GuardAgentHandler(agent_config)
     client = _client()
@@ -68,10 +68,10 @@ async def test_event_attribution_metadata_reaches_the_wire_unchanged(
     assert {k: event["metadata"][k] for k in ATTRIBUTION} == ATTRIBUTION
 
 
+@pytest.mark.usefixtures("fresh_agent_singleton")
 @pytest.mark.asyncio
 async def test_a_duck_typed_event_keeps_the_attribution_metadata(
     agent_config: AgentConfig,
-    fresh_agent_singleton: None,
 ) -> None:
     handler = GuardAgentHandler(agent_config)
     client = _client()
@@ -98,10 +98,10 @@ async def test_a_duck_typed_event_keeps_the_attribution_metadata(
     assert {k: event["metadata"][k] for k in ATTRIBUTION} == ATTRIBUTION
 
 
+@pytest.mark.usefixtures("fresh_agent_singleton")
 @pytest.mark.asyncio
 async def test_the_route_template_reaches_the_wire_and_a_duck_typed_event_keeps_it(
     agent_config: AgentConfig,
-    fresh_agent_singleton: None,
 ) -> None:
     handler = GuardAgentHandler(agent_config)
     client = _client()

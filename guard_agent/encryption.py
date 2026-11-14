@@ -8,6 +8,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from guard_agent._json_types import JsonValue
+from guard_agent.utils import SerializationError
 
 
 class EncryptionError(Exception):
@@ -27,6 +28,13 @@ def _default_json_handler(obj: object) -> str:
     if isinstance(obj, UUID):
         return str(obj)
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def dump_encrypted_json(data: object) -> str:
+    """The JSON text encrypt() seals; also what a per-item check must accept."""
+    return json.dumps(
+        data, separators=(",", ":"), sort_keys=True, default=_default_json_handler
+    )
 
 
 class PayloadEncryptor:
@@ -105,6 +113,7 @@ class PayloadEncryptor:
 
         Raises:
             EncryptionError: If encryption fails
+            SerializationError: If the payload cannot be serialized to JSON
 
         Example:
             >>> data = {
@@ -114,13 +123,10 @@ class PayloadEncryptor:
             >>> encrypted = encryptor.encrypt(data)
         """
         try:
-            json_data = json.dumps(
-                data,
-                separators=(",", ":"),
-                sort_keys=True,
-                default=_default_json_handler,
-            )
-
+            json_data = dump_encrypted_json(data)
+        except (TypeError, ValueError) as e:
+            raise SerializationError(f"Failed to serialize payload: {e}") from e
+        try:
             nonce = os.urandom(self.NONCE_SIZE)
             aad = associated_data.encode() if associated_data else None
             encrypted = self._cipher.encrypt(nonce, json_data.encode(), aad)

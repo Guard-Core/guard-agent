@@ -136,7 +136,7 @@ Adapters expose the same knobs as `agent_*` fields on guard-core's `SecurityConf
 
 **Quota refusal.** The SaaS answers a batch of a project over its event quota with HTTP 200, `success: false` and `quota_exceeded: true`. The agent backs off as for any failed flush and drops the batch (counted in `events_failed` / `metrics_failed`, Redis keys deleted) once `retry_attempts + 1` flushes in a row were refused for quota. Events the SaaS answers with `events_dropped_invalid_timestamp` are lost and counted in `events_failed`, not `events_sent`.
 
-**Permanent rejection.** HTTP 400 / 401 / 403 / 404 / 422 raises `PermanentClientError`; the batch is dropped with a warning, never requeued, so a poison batch cannot loop forever. An encrypted batch whose body cannot be serialized is dropped the same way (`on_error` stage `encryption`), and a missing encryptor or other encryption failure is logged once per run or once per window, with `on_error` at the same rate.
+**Permanent rejection.** HTTP 400 / 401 / 403 / 404 / 422 raises `PermanentClientError`; the batch is dropped with a warning, never requeued, so a poison batch cannot loop forever. An encrypted batch whose body cannot be serialized is dropped the same way (`on_error` stage `encryption`), and so is one event that cannot be serialized, alone (the rest of the batch is sent); a missing encryptor or other encryption failure is logged once per run or once per window, with `on_error` at the same rate.
 
 **Stop.** `stop()` flushes once more with a single attempt per batch inside `stop_timeout` seconds. Items still unsent stay in Redis (when configured) or are counted in `events_failed` / `metrics_failed`, with one WARNING.
 

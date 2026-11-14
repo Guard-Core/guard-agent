@@ -11,6 +11,7 @@ from guard_agent.encryption import (
     _default_json_handler,
     create_encryptor,
 )
+from guard_agent.utils import SerializationError
 
 
 class TestPayloadEncryptor:
@@ -360,12 +361,24 @@ class TestEncryptionEdgeCases:
     def test_encrypt_json_serialization_error(
         self, encryptor: PayloadEncryptor
     ) -> None:
-        """Test that non-serializable data raises EncryptionError (line 118-119)."""
+        """Non-serializable data raises SerializationError."""
         # Mock json.dumps to raise an error
         import json
         from unittest.mock import patch
 
         with patch.object(json, "dumps", side_effect=TypeError("not serializable")):
+            with pytest.raises(SerializationError, match="Failed to serialize payload"):
+                encryptor.encrypt({"test": "value"})
+
+    def test_encrypt_cipher_failure_raises_encryption_error(
+        self, encryptor: PayloadEncryptor
+    ) -> None:
+        """A cipher failure stays an EncryptionError."""
+        from unittest.mock import MagicMock, patch
+
+        broken = MagicMock()
+        broken.encrypt.side_effect = ValueError("x")
+        with patch.object(encryptor, "_cipher", broken):
             with pytest.raises(EncryptionError, match="Failed to encrypt payload"):
                 encryptor.encrypt({"test": "value"})
 

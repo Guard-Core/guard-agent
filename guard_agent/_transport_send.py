@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -11,7 +12,7 @@ from guard_agent._transport_dispatch import (
     TransportDispatchMixin,
 )
 from guard_agent._version import __version__ as _AGENT_VERSION
-from guard_agent.encryption import EncryptionError
+from guard_agent.encryption import EncryptionError, dump_encrypted_json
 from guard_agent.exceptions import (
     AuthenticationRejectedError,
     PayloadTooLargeError,
@@ -62,6 +63,10 @@ class TransportSendMixin(TransportDispatchMixin):
         Returns False only on transient failure, so the caller requeues and
         retains the Redis keys for retry.
         """
+        if not events:
+            return True
+
+        events = self._without_unserializable_items(events, "events")
         if not events:
             return True
 
@@ -148,6 +153,47 @@ class TransportSendMixin(TransportDispatchMixin):
         left = await send_half(items[:midpoint])
         right = await send_half(items[midpoint:])
         return left and right
+
+    def _without_unserializable_items(self, items: list, data_type: str) -> list:
+        """Drop the items the send path could never serialize, keep the rest.
+
+        Each item is checked with the serializer its path uses (the sealed
+        JSON when encrypted, the plain default=str dump otherwise), so one
+        poison item cannot hold its batch or the events behind it.
+        """
+        encrypted = self._encryption_enabled
+        good: list = []
+        first_error: Exception | None = None
+        for item in items:
+            try:
+                dumped = item.model_dump() if hasattr(item, "model_dump") else item
+                if encrypted:
+                    dump_encrypted_json(dumped)
+                else:
+                    json.dumps(dumped, default=str)
+            except (TypeError, ValueError) as e:
+                first_error = first_error or e
+                continue
+            good.append(item)
+        if first_error is not None:
+            self._drop_unserializable_items(
+                data_type, first_error, len(items) - len(good), encrypted
+            )
+        return good
+
+    def _drop_unserializable_items(
+        self, data_type: str, error: Exception, count: int, encrypted: bool
+    ) -> None:
+        self.requests_failed += 1
+        self.items_dropped_permanently += count
+        self.logger.warning(
+            f"Dropping {count} {data_type} item(s) that cannot be serialized: {error}"
+        )
+        self._fire_error_hook(
+            "encryption" if encrypted else "transport_send",
+            SerializationError(str(error)),
+            {"data_type": data_type, "item_count": count},
+        )
 
     def _drop_permanent_rejection(
         self, items: list, error: PermanentClientError, data_type: str

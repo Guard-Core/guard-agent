@@ -53,7 +53,7 @@ class TransportSendMixin(TransportDispatchMixin):
     _encryption_config_reported: bool = False
 
     async def send_events(self, events: list[SecurityEvent]) -> bool:
-        """Send security events to the SaaS platform.
+        """Send security events to the SaaS platform; `events` is never changed.
 
         Returns True when the batch was durably accepted OR intentionally
         dropped because it is permanently un-sendable (non-retryable 4xx);
@@ -61,6 +61,17 @@ class TransportSendMixin(TransportDispatchMixin):
         Returns False only on transient failure, so the caller requeues and
         retains the Redis keys for retry.
         """
+        ok, _dropped = await self._send_events_reporting_drops(events)
+        return ok
+
+    async def _send_events_reporting_drops(
+        self, events: list[SecurityEvent]
+    ) -> tuple[bool, list[SecurityEvent]]:
+        """Send events; also return the ones dropped for good (the flush's call)."""
+        return await self._reporting_drops(events, self._send_events_trimming)
+
+    async def _send_events_trimming(self, events: list[SecurityEvent]) -> bool:
+        """The send; `events` is a working list that loses the items it drops."""
         if not events:
             return True
 
@@ -90,7 +101,18 @@ class TransportSendMixin(TransportDispatchMixin):
             return False
 
     async def send_metrics(self, metrics: list[SecurityMetric]) -> bool:
-        """Send metrics to the SaaS platform."""
+        """Send metrics to the SaaS platform; `metrics` is never changed."""
+        ok, _dropped = await self._send_metrics_reporting_drops(metrics)
+        return ok
+
+    async def _send_metrics_reporting_drops(
+        self, metrics: list[SecurityMetric]
+    ) -> tuple[bool, list[SecurityMetric]]:
+        """Send metrics; also return the ones dropped for good (the flush's call)."""
+        return await self._reporting_drops(metrics, self._send_metrics_trimming)
+
+    async def _send_metrics_trimming(self, metrics: list[SecurityMetric]) -> bool:
+        """The send; `metrics` is a working list that loses the items it drops."""
         if not metrics:
             return True
 
@@ -119,12 +141,20 @@ class TransportSendMixin(TransportDispatchMixin):
             self.requests_failed += 1
             return False
 
+    async def _reporting_drops(
+        self, items: list, send_trimming: Callable[[list], Awaitable[bool]]
+    ) -> tuple[bool, list]:
+        """Run a send on a copy of `items`; return its outcome and what it dropped."""
+        working = list(items)
+        ok = await send_trimming(working)
+        alive = {id(i) for i in working}
+        return ok, [i for i in items if id(i) not in alive]
+
     def _dump_batch(self, batch: EventBatch, data_type: str, items: list) -> dict:
         """The batch as a dict; an item whose own dump raises is dropped first.
 
-        `items` is the caller's list: the dropped items leave it, so the caller
-        never requeues a poison item. A failure that no single item explains
-        is raised as before.
+        `items` is the working list: the dropped items leave it. A failure
+        that no single item explains is raised as before.
         """
         try:
             return batch.model_dump()

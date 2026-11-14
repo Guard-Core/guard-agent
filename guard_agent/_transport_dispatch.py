@@ -226,7 +226,9 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
                     dump_encrypted_json(dumped)
                 else:
                     json.dumps(dumped, default=str)
-            except Exception as e:  # any serializer failure makes the item poison
+            except MemoryError:
+                raise  # the process is short of memory, not the item at fault
+            except Exception as e:  # any other serializer failure makes it poison
                 first_error = first_error or e
                 continue
             good.append(item)

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from guard_agent._transport_lifecycle import TransportLifecycleMixin
@@ -41,6 +42,26 @@ def _without_dropped(
             kept.append(item)
             kept_keys.append(key)
     return kept, kept_keys, dropped_keys
+
+
+class _Held:
+    """What one flush holds: items, their Redis keys, and the poison reported."""
+
+    def __init__(self, items: list, keys: list[str]) -> None:
+        self.items = items
+        self.keys = keys
+        self.dropped: list = []
+        self.counted = 0
+
+    def take_reported_drops(self) -> list[str]:
+        """Take the reported poison out of what is held; return their keys."""
+        kept, kept_keys, dropped_keys = _without_dropped(
+            self.items, self.keys, self.dropped
+        )
+        self.items, self.keys = kept, kept_keys
+        self.counted += len(self.dropped)
+        self.dropped.clear()
+        return dropped_keys
 
 
 def _queued_counts(buffer: object) -> tuple[int, int]:
@@ -135,18 +156,26 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
-        dropped: list[SecurityEvent] = []
+        held = _Held(events, event_keys)
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
+
+        async def settle() -> None:
+            await self._settle_dropped_events(held)
+
         try:
-            success, dropped = await self._send_events_reporting_drops(events)
+            success = await self._send_events_reporting_drops(held, settle)
         except BaseException as caught:
             success = False
             exc = caught
+        await settle()
+        events, event_keys = held.items, held.keys
 
         if success:
-            await self.buffer.confirm_event_redis_keys(event_keys)
+            if event_keys:
+                await self.buffer.confirm_event_redis_keys(event_keys)
             lost = max(0, _dropped_for_good(self.transport) - dropped_before)
+            lost = max(0, lost - held.counted)
             self.events_sent += len(events) - lost
             self.events_failed += lost
             self.logger.debug(f"Flushed {len(events)} events")
@@ -160,9 +189,6 @@ class FlushMixin:
             self._events_retry_after = 0.0
             return
 
-        events, event_keys = await self._settle_dropped_events(
-            events, event_keys, dropped
-        )
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("events", refused):
             await self._drop_events_refused_for_quota(events, event_keys)
@@ -195,18 +221,26 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
-        dropped: list[SecurityMetric] = []
+        held = _Held(metrics, metric_keys)
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
+
+        async def settle() -> None:
+            await self._settle_dropped_metrics(held)
+
         try:
-            success, dropped = await self._send_metrics_reporting_drops(metrics)
+            success = await self._send_metrics_reporting_drops(held, settle)
         except BaseException as caught:
             success = False
             exc = caught
+        await settle()
+        metrics, metric_keys = held.items, held.keys
 
         if success:
-            await self.buffer.confirm_metric_redis_keys(metric_keys)
+            if metric_keys:
+                await self.buffer.confirm_metric_redis_keys(metric_keys)
             lost = max(0, _dropped_for_good(self.transport) - dropped_before)
+            lost = max(0, lost - held.counted)
             self.metrics_sent += len(metrics) - lost
             self.metrics_failed += lost
             self.logger.debug(f"Flushed {len(metrics)} metrics")
@@ -220,9 +254,6 @@ class FlushMixin:
             self._metrics_retry_after = 0.0
             return
 
-        metrics, metric_keys = await self._settle_dropped_metrics(
-            metrics, metric_keys, dropped
-        )
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("metrics", refused):
             await self._drop_metrics_refused_for_quota(metrics, metric_keys)
@@ -247,55 +278,47 @@ class FlushMixin:
             raise exc
 
     async def _send_events_reporting_drops(
-        self, events: list[SecurityEvent]
-    ) -> tuple[bool, list[SecurityEvent]]:
-        """Send events; return the outcome and the events dropped for good.
+        self, held: _Held, settle: Callable[[], Awaitable[None]]
+    ) -> bool:
+        """Send what is held; the real transport fills `held.dropped` as it drops.
 
-        Only the real transport reports its drops; a stand-in drops nothing.
+        A stand-in transport drops nothing.
         """
         if isinstance(self.transport, TransportSendMixin):
-            return await self.transport._send_events_reporting_drops(events)
-        return bool(await self.transport.send_events(events)), []
+            return await self.transport._send_events_reporting_drops(
+                held.items, held.dropped, settle
+            )
+        return bool(await self.transport.send_events(held.items))
 
     async def _send_metrics_reporting_drops(
-        self, metrics: list[SecurityMetric]
-    ) -> tuple[bool, list[SecurityMetric]]:
-        """Send metrics; return the outcome and the metrics dropped for good."""
+        self, held: _Held, settle: Callable[[], Awaitable[None]]
+    ) -> bool:
+        """Send what is held; the real transport fills `held.dropped` as it drops."""
         if isinstance(self.transport, TransportSendMixin):
-            return await self.transport._send_metrics_reporting_drops(metrics)
-        return bool(await self.transport.send_metrics(metrics)), []
+            return await self.transport._send_metrics_reporting_drops(
+                held.items, held.dropped, settle
+            )
+        return bool(await self.transport.send_metrics(held.items))
 
-    async def _settle_dropped_events(
-        self,
-        events: list[SecurityEvent],
-        keys: list[str],
-        dropped: list[SecurityEvent],
-    ) -> tuple[list[SecurityEvent], list[str]]:
-        """Count and delete the events a failed send dropped for good.
+    async def _settle_dropped_events(self, held: _Held) -> None:
+        """Count and delete the events a send dropped for good, once.
 
-        Returns the events and keys that stay for a retry.
+        The list work is synchronous; the Redis delete is shielded so a
+        cancellation cannot leave a dropped event's key behind.
         """
-        kept, kept_keys, dropped_keys = _without_dropped(events, keys, dropped)
-        if dropped_keys:
-            await self.buffer.confirm_event_redis_keys(dropped_keys)
-        self.events_failed += len(dropped)
-        return kept, kept_keys
+        count = len(held.dropped)
+        keys = held.take_reported_drops()
+        self.events_failed += count
+        if keys:
+            await asyncio.shield(self.buffer.confirm_event_redis_keys(keys))
 
-    async def _settle_dropped_metrics(
-        self,
-        metrics: list[SecurityMetric],
-        keys: list[str],
-        dropped: list[SecurityMetric],
-    ) -> tuple[list[SecurityMetric], list[str]]:
-        """Count and delete the metrics a failed send dropped for good.
-
-        Returns the metrics and keys that stay for a retry.
-        """
-        kept, kept_keys, dropped_keys = _without_dropped(metrics, keys, dropped)
-        if dropped_keys:
-            await self.buffer.confirm_metric_redis_keys(dropped_keys)
-        self.metrics_failed += len(dropped)
-        return kept, kept_keys
+    async def _settle_dropped_metrics(self, held: _Held) -> None:
+        """Count and delete the metrics a send dropped for good, once."""
+        count = len(held.dropped)
+        keys = held.take_reported_drops()
+        self.metrics_failed += count
+        if keys:
+            await asyncio.shield(self.buffer.confirm_metric_redis_keys(keys))
 
     def _quota_refusal_limit_reached(self, kind: str, refused: bool) -> bool:
         """Count consecutive flushes the server refused for quota.

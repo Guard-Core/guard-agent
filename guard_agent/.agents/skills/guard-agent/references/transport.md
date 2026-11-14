@@ -9,7 +9,7 @@
 | Server accepted (200/201) | `True` | Delete Redis keys, do not requeue. |
 | Partial-failure 200 (`success=False` or `errors` present) | `False` | Requeue in memory, retain Redis keys. |
 | 413 Payload Too Large | split-or-drop; `True` if both halves resolve, else `False` | See below. |
-| 400 / 404 / 422 Permanent | `True` | Delete Redis keys, do not requeue. |
+| 400 / 403 / 404 / 422 Permanent | `True` | Delete Redis keys, do not requeue. |
 | 429 Rate Limited | retry after `Retry-After` | Retained during retry loop. |
 | 5xx / network error | `False` after retries exhausted | Requeue in memory, retain Redis keys. |
 | 401 / 403 | raises `Exception` | Caught by `send_events`, returns `False`. |
@@ -22,9 +22,9 @@ When `_handle_response` sees HTTP 413 it raises `PayloadTooLargeError` (a subcla
 * If the batch is a single item that still exceeds the cap, drop it with a WARNING, fire the `on_error` hook, and return `True` (no requeue).
 * The split returns `left and right`. Both halves `True` (accepted or permanently dropped) → `True`, caller does not requeue. If either half transiently fails (`False`), the split returns `False` and the caller requeues the original full batch. Note: items already accepted by the server in a succeeding half are not un-sent, so a transient failure on the other half can cause the requeued full batch to re-send already-accepted events. This is the current release behavior; prefer keeping `buffer_size` small so 413 splits are rare.
 
-## Permanent Rejections (400 / 404 / 422)
+## Permanent Rejections (400 / 403 / 404 / 422)
 
-`_NON_RETRYABLE_STATUS_CODES = (400, 404, 413, 422)`. For 400/404/422, `_handle_response` raises `PermanentClientError(status_code, detail)`. `send_events` / `send_metrics` catch it, call `_drop_permanent_rejection` (WARNING log + `on_error` hook), and return `True`. The caller deletes Redis keys and does not requeue. This prevents poison-loop retries of batches the server will never accept.
+`_NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)`. For 400/403/404/422, `_handle_response` raises `PermanentClientError(status_code, detail)`. `send_events` / `send_metrics` catch it, call `_drop_permanent_rejection` (WARNING log + `on_error` hook), and return `True`. The caller deletes Redis keys and does not requeue. This prevents poison-loop retries of batches the server will never accept.
 
 ## Retries and Backoff
 

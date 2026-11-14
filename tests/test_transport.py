@@ -895,8 +895,14 @@ class TestHTTPTransport:
         mock_response.status_code = 403
         mock_response.url = "http://test.com"
 
-        with pytest.raises(Exception, match="Authentication failed: 403"):
+        mock_response.text = "Source IP not in project allowlist"
+
+        from guard_agent.exceptions import PermanentClientError
+
+        with pytest.raises(PermanentClientError) as exc_info:
             await transport._handle_response(mock_response)
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == "Source IP not in project allowlist"
 
     @pytest.mark.asyncio
     async def test_handle_response_500_server_error(

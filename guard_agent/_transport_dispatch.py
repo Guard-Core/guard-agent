@@ -25,7 +25,7 @@ from guard_agent.utils import (
     summarize_response_body,
 )
 
-_NON_RETRYABLE_STATUS_CODES = (400, 404, 413, 422)
+_NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
 
 
 def _iterate(value: object) -> Iterable[object]:
@@ -128,7 +128,7 @@ class TransportResponseMixin:
             )
             raise RateLimitedError(retry_after_seconds)
 
-        elif response.status_code in [401, 403]:
+        elif response.status_code == 401:
             raise Exception(f"Authentication failed: {response.status_code}")
 
         elif response.status_code in _NON_RETRYABLE_STATUS_CODES:

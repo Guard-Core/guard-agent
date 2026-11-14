@@ -7,7 +7,7 @@ class BufferFullError(GuardAgentError):
 
 
 class PermanentClientError(GuardAgentError):
-    """Raised on a non-retryable 4xx (400/404/422).
+    """Raised on a non-retryable 4xx (400/403/404/422).
 
     The batch must be dropped, not retried.
     """

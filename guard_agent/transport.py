@@ -25,6 +25,7 @@ class HTTPTransport(TransportSendMixin, TransportProtocol):
 
         self._encryptor: PayloadEncryptor | None = None
         self._encryption_enabled = False
+        self._prepared_encrypted_posts = {}
         self._init_encryption()
 
         self.circuit_breaker = CircuitBreaker(

@@ -54,10 +54,14 @@ class TestGuardAgentHandler:
         from guard_agent.client import SyncGuardAgentHandler
 
         handler1 = guard_agent(agent_config)
-        handler2 = guard_agent(agent_config)
+        try:
+            handler2 = guard_agent(agent_config)
 
-        assert handler1 is handler2
-        assert isinstance(handler1, GuardAgentHandler | SyncGuardAgentHandler)
+            assert handler1 is handler2
+            assert isinstance(handler1, GuardAgentHandler | SyncGuardAgentHandler)
+        finally:
+            if isinstance(handler1, SyncGuardAgentHandler):
+                handler1.stop()
 
     @pytest.mark.asyncio
     async def test_initialize_redis(

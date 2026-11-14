@@ -16,9 +16,9 @@ UUID4 = re.compile(
 )
 
 
-@pytest.mark.parametrize("rounds", range(5))
+@pytest.mark.parametrize("_round", range(5))
 def test_concurrent_first_resolves_all_return_the_one_stored_id(
-    tmp_path: Path, rounds: int
+    tmp_path: Path, _round: int
 ) -> None:
     state = tmp_path / "fresh" / "install-id"
     barrier = threading.Barrier(8)
@@ -46,7 +46,7 @@ def test_concurrent_first_resolves_all_return_the_one_stored_id(
 def test_a_failed_write_leaves_no_temp_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(self: Path, data: str, encoding: str | None = None) -> int:
+    def refuse(self: Path, data: str, **_kwargs: object) -> int:
         raise PermissionError("denied")
 
     monkeypatch.setattr(Path, "write_text", refuse)
@@ -58,7 +58,7 @@ def test_a_failed_write_leaves_no_temp_file(
 def test_where_hard_links_are_unavailable_the_file_is_still_created_exclusively(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def no_links(src: object, dst: object) -> None:
+    def no_links(_src: object, _dst: object) -> None:
         raise OSError(errno.EPERM, "links not supported")
 
     monkeypatch.setattr(os, "link", no_links)
@@ -77,7 +77,7 @@ def test_losing_the_race_to_a_corrupt_file_replaces_it(
 ) -> None:
     state = tmp_path / "install-id"
 
-    def another_process_wrote_junk(src: object, dst: object) -> None:
+    def another_process_wrote_junk(_src: object, dst: object) -> None:
         Path(str(dst)).write_text("junk\nvalue", encoding="utf-8")
         raise FileExistsError(errno.EEXIST, "exists")
 

@@ -124,7 +124,7 @@ class PayloadEncryptor:
         """
         try:
             json_data = dump_encrypted_json(data)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, RecursionError) as e:
             raise SerializationError(f"Failed to serialize payload: {e}") from e
         try:
             nonce = os.urandom(self.NONCE_SIZE)

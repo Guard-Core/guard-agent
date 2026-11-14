@@ -75,9 +75,7 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_with_retry(
-                "/api/v1/events", batch.model_dump(), "events"
-            )
+            return await self._send_batch("/api/v1/events", batch, "events", events)
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
@@ -107,9 +105,7 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_with_retry(
-                "/api/v1/metrics", batch.model_dump(), "metrics"
-            )
+            return await self._send_batch("/api/v1/metrics", batch, "metrics", metrics)
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
@@ -122,6 +118,40 @@ class TransportSendMixin(TransportDispatchMixin):
             self.logger.error(f"Failed to send metrics: {str(e)}")
             self.requests_failed += 1
             return False
+
+    def _dump_batch(self, batch: EventBatch, data_type: str, items: list) -> dict:
+        """The batch as a dict; an item whose own dump raises is dropped first.
+
+        `items` is the caller's list: the dropped items leave it, so the caller
+        never requeues a poison item. A failure that no single item explains
+        is raised as before.
+        """
+        try:
+            return batch.model_dump()
+        except Exception:
+            good = self._without_unserializable_items(items, data_type)
+            if len(good) == len(items):
+                raise
+            items[:] = good
+            return batch.model_copy(update={data_type: good}).model_dump()
+
+    async def _send_batch(
+        self, endpoint: str, batch: EventBatch, data_type: str, items: list
+    ) -> bool:
+        """Send a batch; whatever the outcome, `items` keeps only the undropped."""
+        data = self._dump_batch(batch, data_type, items)
+        if not items:
+            return True
+        sent = list(data[data_type])
+        try:
+            return await self._send_with_retry(endpoint, data, data_type)
+        finally:
+            remaining = data[data_type]
+            if len(remaining) != len(sent):
+                alive = {id(d) for d in remaining}
+                items[:] = [
+                    i for i, d in zip(items, sent, strict=True) if id(d) in alive
+                ]
 
     async def _split_or_drop_on_payload_too_large(
         self,
@@ -332,7 +362,7 @@ class TransportSendMixin(TransportDispatchMixin):
         error: SerializationError,
     ) -> bool:
         """Drop the poison events and send the rest, or drop the whole batch."""
-        if self._drop_unserializable_events_in_place(data):
+        if self._drop_unserializable_items_in_place(data):
             if not (data.get("events") or data.get("metrics")):
                 return True
             return await self._send_with_retry(endpoint, data, data_type, limiter)

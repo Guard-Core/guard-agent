@@ -283,7 +283,7 @@ async def safe_json_serialize(obj: object) -> str:
     """Serialize object to JSON; raise SerializationError on failure."""
     try:
         return json.dumps(obj, default=str, separators=(",", ":"))
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, RecursionError) as e:
         logging.warning(f"Failed to serialize object: {str(e)}")
         raise SerializationError(str(e)) from e
 

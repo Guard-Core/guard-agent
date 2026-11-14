@@ -23,6 +23,24 @@ def _refused_for_quota(transport: object) -> int:
     return count if isinstance(count, int) else 0
 
 
+def _split_keys_by_drop(
+    before: list, after: list, keys: list[str]
+) -> tuple[list[str], list[str]]:
+    """The Redis keys of the items kept in `after` and of those dropped.
+
+    The transport removes the items it dropped for good from the list it was
+    given, whatever the send's outcome; their keys are not retained.
+    """
+    if len(after) == len(before):
+        return keys, []
+    kept_ids = {id(item) for item in after}
+    kept: list[str] = []
+    dropped: list[str] = []
+    for item, key in zip(before, keys, strict=True):
+        (kept if id(item) in kept_ids else dropped).append(key)
+    return kept, dropped
+
+
 def _queued_counts(buffer: object) -> tuple[int, int]:
     """Events and metrics waiting in a real buffer; a stand-in buffer holds none."""
     if not isinstance(buffer, EventBuffer):
@@ -115,6 +133,7 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
+        sent_events = list(events)
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
         try:
@@ -126,7 +145,7 @@ class FlushMixin:
         if success:
             await self.buffer.confirm_event_redis_keys(event_keys)
             lost = max(0, _dropped_for_good(self.transport) - dropped_before)
-            self.events_sent += len(events) - lost
+            self.events_sent += len(sent_events) - lost
             self.events_failed += lost
             self.logger.debug(f"Flushed {len(events)} events")
             if self._events_failure_streak:
@@ -139,6 +158,7 @@ class FlushMixin:
             self._events_retry_after = 0.0
             return
 
+        event_keys = await self._settle_dropped_events(sent_events, events, event_keys)
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("events", refused):
             await self._drop_events_refused_for_quota(events, event_keys)
@@ -171,6 +191,7 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
+        sent_metrics = list(metrics)
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
         try:
@@ -182,7 +203,7 @@ class FlushMixin:
         if success:
             await self.buffer.confirm_metric_redis_keys(metric_keys)
             lost = max(0, _dropped_for_good(self.transport) - dropped_before)
-            self.metrics_sent += len(metrics) - lost
+            self.metrics_sent += len(sent_metrics) - lost
             self.metrics_failed += lost
             self.logger.debug(f"Flushed {len(metrics)} metrics")
             if self._metrics_failure_streak:
@@ -195,6 +216,9 @@ class FlushMixin:
             self._metrics_retry_after = 0.0
             return
 
+        metric_keys = await self._settle_dropped_metrics(
+            sent_metrics, metrics, metric_keys
+        )
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("metrics", refused):
             await self._drop_metrics_refused_for_quota(metrics, metric_keys)
@@ -217,6 +241,32 @@ class FlushMixin:
             self.logger.error(f"Transport raised sending metrics: {str(exc)}")
             self._fire_error_hook("flush_metrics", exc, {"batch_size": len(metrics)})
             raise exc
+
+    async def _settle_dropped_events(
+        self, sent: list[SecurityEvent], left: list[SecurityEvent], keys: list[str]
+    ) -> list[str]:
+        """Count and delete the events a failed send dropped for good.
+
+        Returns the keys of the events that stay for a retry.
+        """
+        kept, dropped = _split_keys_by_drop(sent, left, keys)
+        if dropped:
+            await self.buffer.confirm_event_redis_keys(dropped)
+        self.events_failed += len(sent) - len(left)
+        return kept
+
+    async def _settle_dropped_metrics(
+        self, sent: list[SecurityMetric], left: list[SecurityMetric], keys: list[str]
+    ) -> list[str]:
+        """Count and delete the metrics a failed send dropped for good.
+
+        Returns the keys of the metrics that stay for a retry.
+        """
+        kept, dropped = _split_keys_by_drop(sent, left, keys)
+        if dropped:
+            await self.buffer.confirm_metric_redis_keys(dropped)
+        self.metrics_failed += len(sent) - len(left)
+        return kept
 
     def _quota_refusal_limit_reached(self, kind: str, refused: bool) -> bool:
         """Count consecutive flushes the server refused for quota.

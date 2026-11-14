@@ -226,7 +226,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
                     dump_encrypted_json(dumped)
                 else:
                     json.dumps(dumped, default=str)
-            except (TypeError, ValueError) as e:
+            except Exception as e:  # any serializer failure makes the item poison
                 first_error = first_error or e
                 continue
             good.append(item)
@@ -250,21 +250,25 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
             {"data_type": data_type, "item_count": count},
         )
 
-    def _drop_unserializable_events_in_place(self, data: Mapping[str, object]) -> bool:
-        """Isolate the poison events of a batch whose serialization just failed.
+    def _drop_unserializable_items_in_place(self, data: Mapping[str, object]) -> bool:
+        """Isolate the poison items of a batch whose serialization just failed.
 
         Runs only after a failure, so a clean flush serializes exactly once.
-        Returns True when it dropped events and left `data` holding the rest;
-        False when no event is to blame, which ends any retry of the isolation.
+        Returns True when it dropped items and left `data` holding the rest;
+        False when no item is to blame, which ends any retry of the isolation.
         """
-        events = data.get("events")
-        if not isinstance(data, dict) or not isinstance(events, list):
+        if not isinstance(data, dict):
             return False
-        good = self._without_unserializable_items(events, "events")
-        if len(good) == len(events):
-            return False
-        data["events"] = good
-        return True
+        dropped = False
+        for kind in ("events", "metrics"):
+            items = data.get(kind)
+            if not isinstance(items, list):
+                continue
+            good = self._without_unserializable_items(items, kind)
+            if len(good) != len(items):
+                data[kind] = good
+                dropped = True
+        return dropped
 
     def _build_post_body(self, json_text: str) -> tuple[bytes, dict[str, str]]:
         """Return wire body bytes plus headers (signature, compression) for a POST.
@@ -482,7 +486,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
         try:
             json_data = await safe_json_serialize(data)
         except SerializationError as e:
-            if self._drop_unserializable_events_in_place(data):
+            if self._drop_unserializable_items_in_place(data):
                 if not (data.get("events") or data.get("metrics")):
                     return True
                 return await self._post_unencrypted(url, data)

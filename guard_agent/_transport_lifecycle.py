@@ -61,6 +61,8 @@ class TransportLifecycleMixin:
         self.requests_sent = 0
         self.requests_failed = 0
         self.bytes_sent = 0
+        self._encryption_config_reported = False
+        self._encryption_error_logged_at: dict[str, float] = {}
 
     def begin_shutdown(self) -> None:
         """Send each remaining batch once: no retry, backoff or limiter wait."""

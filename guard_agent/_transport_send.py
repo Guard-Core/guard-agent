@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
+from typing import TypeVar
 
 from guard_agent._json_types import JsonValue
 from guard_agent._transport_dispatch import (
@@ -33,6 +35,8 @@ from guard_agent.utils import (
 )
 
 _MAX_RETRY_AFTER_SECONDS = 300.0
+_ENCRYPTION_ERROR_LOG_WINDOW_SECONDS = 300.0
+_T = TypeVar("_T")
 
 
 def _is_a_rule_set(body: Mapping[str, JsonValue]) -> bool:
@@ -47,6 +51,7 @@ class TransportSendMixin(TransportDispatchMixin):
     _held_rules_etag: str | None
     items_dropped_permanently: int = 0
     batches_refused_for_quota: int = 0
+    _encryption_config_reported: bool = False
 
     async def send_events(self, events: list[SecurityEvent]) -> bool:
         """Send security events to the SaaS platform.
@@ -295,7 +300,17 @@ class TransportSendMixin(TransportDispatchMixin):
         limiter = limiter or self.rate_limiter
         try:
             prepared = await self._prepare_encrypted_post(endpoint, data)
-        except (EncryptionError, SerializationError) as e:
+        except SerializationError as e:
+            # The envelope carries only the ciphertext and scalar ids, so no
+            # single event can be isolated: the whole batch is dropped.
+            events = data.get("events")
+            metrics = data.get("metrics")
+            total = (len(events) if isinstance(events, list) else 0) + (
+                len(metrics) if isinstance(metrics, list) else 0
+            )
+            self._drop_unserializable_batch(endpoint, data_type, e, total)
+            return True
+        except EncryptionError as e:
             self._abort_failed_preparation(endpoint, data_type, e)
             return False
         if prepared is not None:
@@ -318,17 +333,54 @@ class TransportSendMixin(TransportDispatchMixin):
     def _abort_failed_preparation(
         self, endpoint: str, data_type: str, error: Exception
     ) -> None:
-        """Log, count and hook a batch whose encrypted body could not be built."""
+        """Log, count and hook a batch whose encrypted body could not be built.
+
+        A missing encryptor is a configuration error: it fails every batch the
+        same way, so it is logged once per run. Any other encryption failure is
+        a property of this batch, logged once per window. The batch stays
+        requeued in both cases: the events themselves are valid telemetry, and
+        with Redis attached they survive a fix-and-restart until the TTL, while
+        without Redis the buffer's maxlen bounds what is kept.
+        """
+        self.requests_failed += 1
+        if self._encryptor is None:
+            if self._encryption_config_reported:
+                return
+            self._encryption_config_reported = True
+            note = "configuration error, logged once per run"
+        else:
+            last = self._encryption_error_logged_at.get("encryption")
+            now = time.monotonic()
+            if last is not None and now - last < _ENCRYPTION_ERROR_LOG_WINDOW_SECONDS:
+                return
+            self._encryption_error_logged_at["encryption"] = now
+            note = f"logged once per {_ENCRYPTION_ERROR_LOG_WINDOW_SECONDS:.0f}s"
         self.logger.error(
             f"Aborting encrypted POST to {endpoint}; "
             f"payload preparation failed and batch retained: {error}"
+            f" ({note})"
         )
         self._fire_error_hook(
             "encryption",
             error,
             {"endpoint": endpoint, "data_type": data_type},
         )
+
+    def _drop_unserializable_batch(
+        self, endpoint: str, data_type: str, error: SerializationError, total: int
+    ) -> None:
+        """Warning, counter and hook for a batch dropped as unserializable."""
         self.requests_failed += 1
+        self.items_dropped_permanently += total
+        self.logger.warning(
+            f"Dropping {data_type} batch of {total} item(s); the payload "
+            f"cannot be serialized: {error}"
+        )
+        self._fire_error_hook(
+            "encryption",
+            error,
+            {"endpoint": endpoint, "data_type": data_type, "item_count": total},
+        )
 
     async def _attempt_send_once(
         self,

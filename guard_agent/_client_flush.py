@@ -4,6 +4,7 @@ import time
 from typing import Protocol
 
 from guard_agent._transport_lifecycle import TransportLifecycleMixin
+from guard_agent._transport_send import TransportSendMixin
 from guard_agent.buffer import EventBuffer
 from guard_agent.models import AgentConfig, SecurityEvent, SecurityMetric
 from guard_agent.utils import calculate_backoff_delay, fire_error_hook
@@ -21,6 +22,25 @@ def _refused_for_quota(transport: object) -> int:
     """The transport's lifetime count of batches the server refused for quota."""
     count = getattr(transport, "batches_refused_for_quota", 0)
     return count if isinstance(count, int) else 0
+
+
+def _without_dropped(
+    items: list, keys: list[str], dropped: list
+) -> tuple[list, list[str], list[str]]:
+    """The items and keys that stay for a retry, and the keys of the dropped."""
+    if not dropped:
+        return items, keys, []
+    dropped_ids = {id(item) for item in dropped}
+    kept: list = []
+    kept_keys: list[str] = []
+    dropped_keys: list[str] = []
+    for item, key in zip(items, keys, strict=True):
+        if id(item) in dropped_ids:
+            dropped_keys.append(key)
+        else:
+            kept.append(item)
+            kept_keys.append(key)
+    return kept, kept_keys, dropped_keys
 
 
 def _queued_counts(buffer: object) -> tuple[int, int]:
@@ -115,10 +135,11 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
+        dropped: list[SecurityEvent] = []
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
         try:
-            success = bool(await self.transport.send_events(events))
+            success, dropped = await self._send_events_reporting_drops(events)
         except BaseException as caught:
             success = False
             exc = caught
@@ -139,6 +160,9 @@ class FlushMixin:
             self._events_retry_after = 0.0
             return
 
+        events, event_keys = await self._settle_dropped_events(
+            events, event_keys, dropped
+        )
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("events", refused):
             await self._drop_events_refused_for_quota(events, event_keys)
@@ -171,10 +195,11 @@ class FlushMixin:
             return
 
         exc: BaseException | None = None
+        dropped: list[SecurityMetric] = []
         dropped_before = _dropped_for_good(self.transport)
         refused_before = _refused_for_quota(self.transport)
         try:
-            success = bool(await self.transport.send_metrics(metrics))
+            success, dropped = await self._send_metrics_reporting_drops(metrics)
         except BaseException as caught:
             success = False
             exc = caught
@@ -195,6 +220,9 @@ class FlushMixin:
             self._metrics_retry_after = 0.0
             return
 
+        metrics, metric_keys = await self._settle_dropped_metrics(
+            metrics, metric_keys, dropped
+        )
         refused = _refused_for_quota(self.transport) > refused_before
         if self._quota_refusal_limit_reached("metrics", refused):
             await self._drop_metrics_refused_for_quota(metrics, metric_keys)
@@ -217,6 +245,57 @@ class FlushMixin:
             self.logger.error(f"Transport raised sending metrics: {str(exc)}")
             self._fire_error_hook("flush_metrics", exc, {"batch_size": len(metrics)})
             raise exc
+
+    async def _send_events_reporting_drops(
+        self, events: list[SecurityEvent]
+    ) -> tuple[bool, list[SecurityEvent]]:
+        """Send events; return the outcome and the events dropped for good.
+
+        Only the real transport reports its drops; a stand-in drops nothing.
+        """
+        if isinstance(self.transport, TransportSendMixin):
+            return await self.transport._send_events_reporting_drops(events)
+        return bool(await self.transport.send_events(events)), []
+
+    async def _send_metrics_reporting_drops(
+        self, metrics: list[SecurityMetric]
+    ) -> tuple[bool, list[SecurityMetric]]:
+        """Send metrics; return the outcome and the metrics dropped for good."""
+        if isinstance(self.transport, TransportSendMixin):
+            return await self.transport._send_metrics_reporting_drops(metrics)
+        return bool(await self.transport.send_metrics(metrics)), []
+
+    async def _settle_dropped_events(
+        self,
+        events: list[SecurityEvent],
+        keys: list[str],
+        dropped: list[SecurityEvent],
+    ) -> tuple[list[SecurityEvent], list[str]]:
+        """Count and delete the events a failed send dropped for good.
+
+        Returns the events and keys that stay for a retry.
+        """
+        kept, kept_keys, dropped_keys = _without_dropped(events, keys, dropped)
+        if dropped_keys:
+            await self.buffer.confirm_event_redis_keys(dropped_keys)
+        self.events_failed += len(dropped)
+        return kept, kept_keys
+
+    async def _settle_dropped_metrics(
+        self,
+        metrics: list[SecurityMetric],
+        keys: list[str],
+        dropped: list[SecurityMetric],
+    ) -> tuple[list[SecurityMetric], list[str]]:
+        """Count and delete the metrics a failed send dropped for good.
+
+        Returns the metrics and keys that stay for a retry.
+        """
+        kept, kept_keys, dropped_keys = _without_dropped(metrics, keys, dropped)
+        if dropped_keys:
+            await self.buffer.confirm_metric_redis_keys(dropped_keys)
+        self.metrics_failed += len(dropped)
+        return kept, kept_keys
 
     def _quota_refusal_limit_reached(self, kind: str, refused: bool) -> bool:
         """Count consecutive flushes the server refused for quota.

@@ -9,6 +9,7 @@ from guard_agent._transport_dispatch import (
     TransportDispatchMixin,
 )
 from guard_agent._version import __version__ as _AGENT_VERSION
+from guard_agent.encryption import EncryptionError
 from guard_agent.exceptions import (
     AuthenticationRejectedError,
     PayloadTooLargeError,
@@ -25,6 +26,7 @@ from guard_agent.models import (
 from guard_agent.utils import (
     RateLimitedError,
     RateLimiter,
+    SerializationError,
     calculate_backoff_delay,
     generate_batch_id,
     get_current_timestamp,
@@ -291,49 +293,92 @@ class TransportSendMixin(TransportDispatchMixin):
     ) -> bool:
         """Send data with retry logic and circuit breaker."""
         limiter = limiter or self.rate_limiter
-        for attempt in range(self._post_retry_attempts() + 1):
-            try:
-                if not await limiter.acquire():
-                    retry_after = limiter.get_retry_after()
-                    self.logger.warning(
-                        f"Rate limit exceeded, waiting {retry_after:.1f}s"
-                    )
-                    if not self.shutting_down:
-                        await asyncio.sleep(retry_after)
-                    continue
-
-                result = await self.circuit_breaker.call(
-                    self._make_request, "POST", endpoint, data
+        try:
+            prepared = await self._prepare_encrypted_post(endpoint, data)
+        except (EncryptionError, SerializationError) as e:
+            self._abort_failed_preparation(endpoint, data_type, e)
+            return False
+        if prepared is not None:
+            # The encrypted body is kept for this batch only and dropped when
+            # the batch is accepted or given up, so every retry resends the
+            # identical ciphertext.
+            self._prepared_encrypted_posts[id(data)] = prepared
+        try:
+            for attempt in range(self._post_retry_attempts() + 1):
+                outcome = await self._attempt_send_once(
+                    endpoint, data, data_type, limiter, attempt
                 )
-
-                outcome = self._evaluate_send_result(result, data_type)
                 if outcome is not None:
                     return outcome
-
-            except RateLimitedError as e:
-                delay = min(e.retry_after_seconds, _MAX_RETRY_AFTER_SECONDS)
-                self.logger.warning(
-                    f"Server rate-limited {data_type}; sleeping {delay:.1f}s "
-                    f"per Retry-After"
-                )
-                await self._sleep_or_record_giveup(attempt, delay)
-            except PermanentClientError:
-                raise
-            except Exception as e:
-                self.logger.warning(
-                    f"Attempt {attempt + 1} failed for {data_type}: {str(e)}"
-                )
-
-                delay = calculate_backoff_delay(attempt, self.config.backoff_factor)
-                if not await self._sleep_or_record_giveup(attempt, delay):
-                    self.logger.error(f"All retry attempts failed for {data_type}")
-                    self._fire_error_hook(
-                        "transport_send",
-                        e,
-                        {"endpoint": endpoint, "data_type": data_type},
-                    )
+        finally:
+            self._prepared_encrypted_posts.pop(id(data), None)
 
         return False
+
+    def _abort_failed_preparation(
+        self, endpoint: str, data_type: str, error: Exception
+    ) -> None:
+        """Log, count and hook a batch whose encrypted body could not be built."""
+        self.logger.error(
+            f"Aborting encrypted POST to {endpoint}; "
+            f"payload preparation failed and batch retained: {error}"
+        )
+        self._fire_error_hook(
+            "encryption",
+            error,
+            {"endpoint": endpoint, "data_type": data_type},
+        )
+        self.requests_failed += 1
+
+    async def _attempt_send_once(
+        self,
+        endpoint: str,
+        data: Mapping[str, object],
+        data_type: str,
+        limiter: RateLimiter,
+        attempt: int,
+    ) -> bool | None:
+        """One POST attempt: True accepted, False partial failure, None retry."""
+        try:
+            if not await limiter.acquire():
+                retry_after = limiter.get_retry_after()
+                self.logger.warning(f"Rate limit exceeded, waiting {retry_after:.1f}s")
+                if not self.shutting_down:
+                    await asyncio.sleep(retry_after)
+                return None
+
+            result = await self.circuit_breaker.call(
+                self._make_request, "POST", endpoint, data
+            )
+
+            outcome = self._evaluate_send_result(result, data_type)
+            if outcome is not None:
+                return outcome
+
+        except RateLimitedError as e:
+            delay = min(e.retry_after_seconds, _MAX_RETRY_AFTER_SECONDS)
+            self.logger.warning(
+                f"Server rate-limited {data_type}; sleeping {delay:.1f}s "
+                f"per Retry-After"
+            )
+            await self._sleep_or_record_giveup(attempt, delay)
+        except PermanentClientError:
+            raise
+        except Exception as e:
+            self.logger.warning(
+                f"Attempt {attempt + 1} failed for {data_type}: {str(e)}"
+            )
+
+            delay = calculate_backoff_delay(attempt, self.config.backoff_factor)
+            if not await self._sleep_or_record_giveup(attempt, delay):
+                self.logger.error(f"All retry attempts failed for {data_type}")
+                self._fire_error_hook(
+                    "transport_send",
+                    e,
+                    {"endpoint": endpoint, "data_type": data_type},
+                )
+
+        return None
 
     async def _back_off_after_rate_limited_get(
         self, error: RateLimitedError, endpoint: str, attempt: int

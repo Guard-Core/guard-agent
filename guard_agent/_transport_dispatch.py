@@ -3,7 +3,8 @@ import gzip
 import logging
 import time
 from collections.abc import Iterable, Mapping
-from typing import NoReturn
+from dataclasses import dataclass
+from typing import ClassVar, NoReturn
 
 import httpx
 
@@ -21,6 +22,7 @@ from guard_agent.signing import sign_payload
 from guard_agent.utils import (
     RateLimitedError,
     SerializationError,
+    generate_batch_id,
     parse_retry_after_seconds,
     safe_json_serialize,
     sanitize_headers,
@@ -29,6 +31,20 @@ from guard_agent.utils import (
 
 _NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
+
+
+@dataclass(frozen=True)
+class _PreparedEncryptedPost:
+    """One batch's encrypted wire body, built once and resent for every retry.
+
+    The encrypted_payload inside carries a fresh AES-GCM nonce, so it is built
+    a single time per batch: re-encrypting per attempt would resend a different
+    ciphertext and defeat the server's replay protection.
+    """
+
+    url: str
+    body: bytes
+    headers: dict[str, str]
 
 
 def _iterate(value: object) -> Iterable[object]:
@@ -184,7 +200,12 @@ class TransportResponseMixin:
 
 
 class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
-    _ENCRYPTED_ENDPOINTS = ("/api/v1/events", "/api/v1/metrics")
+    _ENCRYPTED_ENDPOINTS: ClassVar[dict[str, str]] = {
+        "/api/v1/events": "/api/v1/events/encrypted",
+        "/api/v1/metrics": "/api/v1/events/encrypted",
+        "/api/v1/status": "/api/v1/status/encrypted",
+    }
+    _prepared_encrypted_posts: dict[int, _PreparedEncryptedPost]
 
     def _build_post_body(self, json_text: str) -> tuple[bytes, dict[str, str]]:
         """Return wire body bytes plus headers (signature, compression) for a POST.
@@ -261,7 +282,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
         endpoint_base = self.config.endpoint.rstrip("/")
         url = f"{endpoint_base}{endpoint}"
         if self._is_encrypted_target(method, endpoint, data):
-            actual_url = f"{endpoint_base}/api/v1/events/encrypted"
+            actual_url = f"{endpoint_base}{self._ENCRYPTED_ENDPOINTS[endpoint]}"
         else:
             actual_url = url
 
@@ -288,7 +309,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
         client = self._require_client()
         if method == "POST" and data:
             if self._is_encrypted_target(method, endpoint, data):
-                return await self._post_encrypted(data)
+                return await self._post_encrypted(data, endpoint)
             return await self._post_unencrypted(url, data)
         if method == "GET":
             extra: dict[str, object] = {}
@@ -305,8 +326,17 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
             return result
         raise ValueError(f"Unsupported method: {method}")
 
-    def _build_encrypted_payload(self, data: Mapping[str, object]) -> dict[str, object]:
-        """Serialize events/metrics for encryption."""
+    def _build_encrypted_payload(
+        self, endpoint: str, data: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Serialize the inner payload for the endpoint's encrypted envelope.
+
+        The status payload decrypts to exactly the AgentStatus dump the plain
+        /status route accepts; the events payload keeps its events/metrics list
+        shape for /events/encrypted.
+        """
+        if endpoint == "/api/v1/status":
+            return dict(data)
         return {
             "events": [
                 event.model_dump(mode="json") if hasattr(event, "model_dump") else event
@@ -320,35 +350,69 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
             ],
         }
 
-    async def _post_encrypted(
-        self, data: Mapping[str, object]
-    ) -> dict[str, JsonValue] | bool:
-        """POST an encrypted payload to the dedicated encrypted endpoint."""
+    async def _build_encrypted_post(
+        self, endpoint: str, data: Mapping[str, object]
+    ) -> _PreparedEncryptedPost:
+        """Encrypt one batch into its wire body, once, before any retry.
+
+        A status batch gets a fresh batch_id here too; the server logs it but
+        never reads it.
+        """
         if not self._encryptor:
             raise EncryptionError("Encryptor not initialized")
-        client = self._require_client()
-
-        encrypted_payload = self._encryptor.encrypt(self._build_encrypted_payload(data))
+        encrypted_url = (
+            f"{self.config.endpoint.rstrip('/')}{self._ENCRYPTED_ENDPOINTS[endpoint]}"
+        )
         encrypted_data = {
-            "encrypted_payload": encrypted_payload,
-            "batch_id": data.get("batch_id"),
+            "encrypted_payload": self._encryptor.encrypt(
+                self._build_encrypted_payload(endpoint, data)
+            ),
+            "batch_id": data.get("batch_id") or generate_batch_id(),
             "agent_version": _AGENT_VERSION,
             "guard_version": self.config.guard_version,
             "guard_core_version": self.config.guard_core_version,
         }
-        encrypted_url = f"{self.config.endpoint.rstrip('/')}/api/v1/events/encrypted"
-        try:
-            json_data = await safe_json_serialize(encrypted_data)
-        except SerializationError as e:
-            self.logger.error(
-                f"Aborting encrypted POST to {encrypted_url}; "
-                f"payload serialization failed and batch retained: {e}"
-            )
-            self._fire_error_hook("encryption", e, {"endpoint": encrypted_url})
-            return False
+        json_data = await safe_json_serialize(encrypted_data)
         body, headers = self._build_post_body(json_data)
-        self.bytes_sent += len(body)
-        response = await client.post(encrypted_url, content=body, headers=headers)
+        return _PreparedEncryptedPost(url=encrypted_url, body=body, headers=headers)
+
+    async def _prepare_encrypted_post(
+        self, endpoint: str, data: Mapping[str, object]
+    ) -> _PreparedEncryptedPost | None:
+        """Return the batch's encrypted wire body, or None for a plain POST."""
+        if not self._is_encrypted_target("POST", endpoint, data):
+            return None
+        return await self._build_encrypted_post(endpoint, data)
+
+    async def _post_encrypted(
+        self, data: Mapping[str, object], endpoint: str = "/api/v1/events"
+    ) -> dict[str, JsonValue] | bool:
+        """POST an encrypted payload to the endpoint's encrypted URL.
+
+        The prepared body comes from _send_with_retry's once-per-batch
+        preparation, so every attempt of one batch sends byte-identical
+        ciphertext; without one (a direct call), the batch is encrypted here.
+        """
+        prepared = self._prepared_encrypted_posts.get(id(data))
+        if prepared is None:
+            try:
+                prepared = await self._build_encrypted_post(endpoint, data)
+            except SerializationError as e:
+                encrypted_url = (
+                    f"{self.config.endpoint.rstrip('/')}"
+                    f"{self._ENCRYPTED_ENDPOINTS[endpoint]}"
+                )
+                self.logger.error(
+                    f"Aborting encrypted POST to {encrypted_url}; "
+                    f"payload serialization failed and batch retained: {e}"
+                )
+                self._fire_error_hook("encryption", e, {"endpoint": encrypted_url})
+                return False
+        client = self._require_client()
+        self.bytes_sent += len(prepared.body)
+        response = await client.post(
+            prepared.url, content=prepared.body, headers=prepared.headers
+        )
         return await self._handle_response(response)
 
     async def _post_unencrypted(

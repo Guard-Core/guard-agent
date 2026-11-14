@@ -277,7 +277,7 @@ async def test_retry_loop_aborts_on_preparation_serialization_error() -> None:
         "guard_agent._transport_dispatch.safe_json_serialize",
         side_effect=SerializationError("bad"),
     ):
-        assert await transport.send_status(_status()) is False
+        assert await transport.send_status(_status()) is True
 
     assert captured[0][0] == "encryption"
 

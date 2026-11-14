@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -12,7 +11,7 @@ from guard_agent._transport_dispatch import (
     TransportDispatchMixin,
 )
 from guard_agent._version import __version__ as _AGENT_VERSION
-from guard_agent.encryption import EncryptionError, dump_encrypted_json
+from guard_agent.encryption import EncryptionError
 from guard_agent.exceptions import (
     AuthenticationRejectedError,
     PayloadTooLargeError,
@@ -50,7 +49,6 @@ class TransportSendMixin(TransportDispatchMixin):
     logger: logging.Logger
     _held_rules: DynamicRules | None
     _held_rules_etag: str | None
-    items_dropped_permanently: int = 0
     batches_refused_for_quota: int = 0
     _encryption_config_reported: bool = False
 
@@ -63,10 +61,6 @@ class TransportSendMixin(TransportDispatchMixin):
         Returns False only on transient failure, so the caller requeues and
         retains the Redis keys for retry.
         """
-        if not events:
-            return True
-
-        events = self._without_unserializable_items(events, "events")
         if not events:
             return True
 
@@ -153,47 +147,6 @@ class TransportSendMixin(TransportDispatchMixin):
         left = await send_half(items[:midpoint])
         right = await send_half(items[midpoint:])
         return left and right
-
-    def _without_unserializable_items(self, items: list, data_type: str) -> list:
-        """Drop the items the send path could never serialize, keep the rest.
-
-        Each item is checked with the serializer its path uses (the sealed
-        JSON when encrypted, the plain default=str dump otherwise), so one
-        poison item cannot hold its batch or the events behind it.
-        """
-        encrypted = self._encryption_enabled
-        good: list = []
-        first_error: Exception | None = None
-        for item in items:
-            try:
-                dumped = item.model_dump() if hasattr(item, "model_dump") else item
-                if encrypted:
-                    dump_encrypted_json(dumped)
-                else:
-                    json.dumps(dumped, default=str)
-            except (TypeError, ValueError) as e:
-                first_error = first_error or e
-                continue
-            good.append(item)
-        if first_error is not None:
-            self._drop_unserializable_items(
-                data_type, first_error, len(items) - len(good), encrypted
-            )
-        return good
-
-    def _drop_unserializable_items(
-        self, data_type: str, error: Exception, count: int, encrypted: bool
-    ) -> None:
-        self.requests_failed += 1
-        self.items_dropped_permanently += count
-        self.logger.warning(
-            f"Dropping {count} {data_type} item(s) that cannot be serialized: {error}"
-        )
-        self._fire_error_hook(
-            "encryption" if encrypted else "transport_send",
-            SerializationError(str(error)),
-            {"data_type": data_type, "item_count": count},
-        )
 
     def _drop_permanent_rejection(
         self, items: list, error: PermanentClientError, data_type: str
@@ -347,15 +300,9 @@ class TransportSendMixin(TransportDispatchMixin):
         try:
             prepared = await self._prepare_encrypted_post(endpoint, data)
         except SerializationError as e:
-            # The envelope carries only the ciphertext and scalar ids, so no
-            # single event can be isolated: the whole batch is dropped.
-            events = data.get("events")
-            metrics = data.get("metrics")
-            total = (len(events) if isinstance(events, list) else 0) + (
-                len(metrics) if isinstance(metrics, list) else 0
+            return await self._send_after_unserializable(
+                endpoint, data, data_type, limiter, e
             )
-            self._drop_unserializable_batch(endpoint, data_type, e, total)
-            return True
         except EncryptionError as e:
             self._abort_failed_preparation(endpoint, data_type, e)
             return False
@@ -375,6 +322,29 @@ class TransportSendMixin(TransportDispatchMixin):
             self._prepared_encrypted_posts.pop(id(data), None)
 
         return False
+
+    async def _send_after_unserializable(
+        self,
+        endpoint: str,
+        data: Mapping[str, object],
+        data_type: str,
+        limiter: RateLimiter,
+        error: SerializationError,
+    ) -> bool:
+        """Drop the poison events and send the rest, or drop the whole batch."""
+        if self._drop_unserializable_events_in_place(data):
+            if not (data.get("events") or data.get("metrics")):
+                return True
+            return await self._send_with_retry(endpoint, data, data_type, limiter)
+        # No single event is to blame (the envelope itself failed), so the
+        # whole batch is dropped.
+        events = data.get("events")
+        metrics = data.get("metrics")
+        total = (len(events) if isinstance(events, list) else 0) + (
+            len(metrics) if isinstance(metrics, list) else 0
+        )
+        self._drop_unserializable_batch(endpoint, data_type, error, total)
+        return True
 
     def _abort_failed_preparation(
         self, endpoint: str, data_type: str, error: Exception

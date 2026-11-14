@@ -10,7 +10,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -175,3 +175,22 @@ async def test_encrypt_raises_serialization_error_for_a_poison_payload() -> None
     with pytest.raises(SerializationError):
         encryptor.encrypt({"x": _Unserializable()})
     assert isinstance(encryptor.encrypt({"x": 1}), str)
+
+
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_a_clean_flush_never_runs_the_isolation(encrypted: bool) -> None:
+    host, client, captured = _setup(encrypted)
+    await host.buffer.add_event(_event("a"))
+    await host.buffer.add_event(_event("b"))
+
+    with patch.object(
+        host.transport,
+        "_without_unserializable_items",
+        wraps=host.transport._without_unserializable_items,
+    ) as spy:
+        await host._flush_events()
+
+    assert client.post.await_count == 1
+    assert host.events_sent == 2
+    assert spy.call_count == 0
+    assert captured == []

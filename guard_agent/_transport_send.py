@@ -360,6 +360,31 @@ class TransportSendMixin(TransportDispatchMixin):
         else:
             self.requests_failed += 1
 
+    async def _get_once_past_rate_limit_and_breaker(
+        self,
+        endpoint: str,
+        headers: dict[str, str] | None,
+        params: dict[str, str] | None,
+    ) -> dict[str, JsonValue] | bool:
+        while not await self.rules_rate_limiter.acquire():
+            await asyncio.sleep(self.rules_rate_limiter.get_retry_after())
+
+        return await self.circuit_breaker.call(
+            self._make_request,
+            "GET",
+            endpoint,
+            None,
+            headers or None,
+            params or None,
+        )
+
+    async def _back_off_after_non_object_get(self, attempt: int) -> None:
+        self.requests_failed += 1
+        if attempt < self.config.retry_attempts:
+            await asyncio.sleep(
+                calculate_backoff_delay(attempt, self.config.backoff_factor)
+            )
+
     async def _get_with_retry(
         self,
         endpoint: str,
@@ -369,27 +394,14 @@ class TransportSendMixin(TransportDispatchMixin):
         """GET request with retry logic and circuit breaker."""
         for attempt in range(self.config.retry_attempts + 1):
             try:
-                while not await self.rules_rate_limiter.acquire():
-                    await asyncio.sleep(self.rules_rate_limiter.get_retry_after())
-
-                response_data = await self.circuit_breaker.call(
-                    self._make_request,
-                    "GET",
-                    endpoint,
-                    None,
-                    headers or None,
-                    params or None,
+                response_data = await self._get_once_past_rate_limit_and_breaker(
+                    endpoint, headers, params
                 )
 
                 if isinstance(response_data, dict):
                     self.requests_sent += 1
                     return response_data
-                else:
-                    self.requests_failed += 1
-                    if attempt < self.config.retry_attempts:
-                        await asyncio.sleep(
-                            calculate_backoff_delay(attempt, self.config.backoff_factor)
-                        )
+                await self._back_off_after_non_object_get(attempt)
 
             except RateLimitedError as e:
                 await self._back_off_after_rate_limited_get(e, endpoint, attempt)

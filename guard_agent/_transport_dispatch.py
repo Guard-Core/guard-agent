@@ -51,6 +51,14 @@ class ETaggedResponse(dict[str, JsonValue]):
         self.etag = etag
 
 
+def _what_was_refused(response: httpx.Response) -> str:
+    try:
+        is_get = response.request.method == "GET"
+    except RuntimeError:  # httpx: a response built without a request
+        return "the batch"
+    return "the rules fetch" if is_get else "the batch"
+
+
 class TransportResponseMixin:
     logger: logging.Logger
     _odd_success_body_warned: bool = False
@@ -68,15 +76,17 @@ class TransportResponseMixin:
             label = "Unexpected error"
         self.logger.error(f"{label} for {method} {url}: {type(exc).__name__}: {exc!r}")
 
-    def _log_auth_rejection_once_per_window(self, url: object, reason: str) -> None:
+    def _log_auth_rejection_once_per_window(
+        self, url: object, reason: str, refused: str
+    ) -> None:
         now = time.monotonic()
         last = self._auth_rejection_logged_at
         if last is not None and now - last < _AUTH_REJECTION_LOG_WINDOW_SECONDS:
             return
         self._auth_rejection_logged_at = now
         self.logger.error(
-            f"Authentication rejected (401) for {url}: {reason}; dropping the "
-            f"batch, later batches are still sent (logged once per "
+            f"Authentication rejected (401) for {url}: {reason}; dropping "
+            f"{refused}, later requests are still sent (logged once per "
             f"{_AUTH_REJECTION_LOG_WINDOW_SECONDS:.0f}s)"
         )
 
@@ -146,14 +156,16 @@ class TransportResponseMixin:
 
         elif response.status_code == 401:
             error_text = summarize_response_body(response.text)
-            self._log_auth_rejection_once_per_window(response.url, error_text)
+            self._log_auth_rejection_once_per_window(
+                response.url, error_text, _what_was_refused(response)
+            )
             raise AuthenticationRejectedError(error_text)
 
         elif response.status_code in _NON_RETRYABLE_STATUS_CODES:
             error_text = summarize_response_body(response.text)
             self.logger.error(
-                f"Permanent client error {response.status_code} for {response.url}: "
-                f"{error_text}"
+                f"Permanent client error {response.status_code} for {response.url}, "
+                f"refused {_what_was_refused(response)}: {error_text}"
             )
             self._raise_for_permanent_error(response.status_code, error_text)
 
@@ -257,6 +269,8 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
             return await self._dispatch_request(
                 method, endpoint, url, data, headers, params
             )
+        except PermanentClientError:
+            raise  # an expected refusal, already logged where it was raised
         except Exception as e:
             self._log_request_error(method, actual_url, e)
             raise

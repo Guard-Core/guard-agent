@@ -324,7 +324,7 @@ class TransportSendMixin(TransportDispatchMixin):
             f"payload preparation failed and batch retained: {error}"
         )
         self._fire_error_hook(
-            "transport_send",
+            "encryption",
             error,
             {"endpoint": endpoint, "data_type": data_type},
         )

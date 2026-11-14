@@ -262,7 +262,7 @@ async def test_retry_loop_aborts_on_encryption_failure() -> None:
         assert await transport.send_events([_event()]) is False
 
     assert client.post.call_count == 0
-    assert captured[0][0] == "transport_send"
+    assert captured[0][0] == "encryption"
 
 
 async def test_retry_loop_aborts_on_preparation_serialization_error() -> None:
@@ -279,7 +279,7 @@ async def test_retry_loop_aborts_on_preparation_serialization_error() -> None:
     ):
         assert await transport.send_status(_status()) is False
 
-    assert captured[0][0] == "transport_send"
+    assert captured[0][0] == "encryption"
 
 
 async def test_encryptor_missing_in_retry_loop_aborts() -> None:
@@ -318,3 +318,23 @@ async def test_unbound_response_is_classified_as_refused_batch() -> None:
 
     assert await transport.send_events([_event()]) is True
     assert client.post.call_count == 1
+
+
+async def test_direct_encrypted_post_serialization_failure_fires_encryption() -> None:
+    captured: list[tuple[str, BaseException, dict[str, object]]] = []
+    transport = _transport(
+        project_encryption_key=_key(),
+        on_error=lambda s, e, c: captured.append((s, e, c)),
+    )
+    client = _client_with(_response(200, {"success": True}))
+    transport._client = client
+    data: dict[str, object] = {"batch_id": "direct", "events": [_event()]}
+
+    with patch(
+        "guard_agent._transport_dispatch.safe_json_serialize",
+        side_effect=SerializationError("bad"),
+    ):
+        assert await transport._post_encrypted(data, "/api/v1/events") is False
+
+    assert client.post.call_count == 0
+    assert captured[0][0] == "encryption"

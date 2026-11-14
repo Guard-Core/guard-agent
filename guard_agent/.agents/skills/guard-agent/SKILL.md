@@ -12,7 +12,7 @@ Framework-agnostic telemetry and monitoring agent for the Guard ecosystem. Buffe
 * Client setup: build an `AgentConfig`, call `guard_agent(config)` for the handler; see [Setup](#setup).
 * Buffer/flush config: `buffer_size`, `flush_interval`, `high_watermark_ratio`; keep the buffer small vs the 256 KiB SaaS body cap; see [the buffering reference](references/buffering.md).
 * Redis persistence: `ttl=3600s`, keys retained on failure and deleted only on success; see [the Redis reference](references/redis.md).
-* 413 / permanent rejections: HTTP 413 splits the batch in half and retries each half (or drops a single over-cap item); 400/403/404/422 are dropped, not requeued; see [the transport reference](references/transport.md).
+* 413 / permanent rejections: HTTP 413 splits the batch in half and retries each half (or drops a single over-cap item); 400/401/403/404/422 are dropped, not requeued; see [the transport reference](references/transport.md).
 * Logging: handler construction configures the `guard_agent` logger non-destructively with prefixed log lines; JSON format and a file sink via explicit `setup_agent_logging()`; see [the logging reference](references/logging.md).
 * logfire mute: the agent mutes its telemetry Pydantic models at import so a host `logfire.instrument_pydantic()` does not emit per-event validation spans; see [the logfire mute reference](references/logfire-mute.md).
 * Config reference: every `AgentConfig` field with defaults; see [the config reference](references/config.md).
@@ -79,7 +79,7 @@ When `initialize_redis(redis_handler)` is called, every buffered item is also wr
 `send_events` / `send_metrics` return `True` when the batch was durably accepted OR intentionally dropped because it is permanently un-sendable; the caller deletes Redis keys and does not requeue in both cases. They return `False` only on transient failure, so the caller requeues and retains the Redis keys.
 
 * HTTP 413 raises `PayloadTooLargeError`. The caller splits the batch in half and retries each half recursively; a single over-cap item is dropped with a warning.
-* HTTP 400 / 403 / 404 / 422 raises `PermanentClientError`; the batch is dropped with a warning (no requeue, no poison-loop retry).
+* HTTP 400 / 401 / 403 / 404 / 422 raises `PermanentClientError`; the batch is dropped with a warning (no requeue, no poison-loop retry).
 * HTTP 429 honors `Retry-After`. 5xx and network errors are retried up to `retry_attempts` with backoff.
 
 See [the transport reference](references/transport.md) for the exact return semantics, including the split-batch transient-failure edge case.
@@ -96,7 +96,7 @@ See [the transport reference](references/transport.md) for the exact return sema
 
 * **`guard_agent()` dispatches on context and is a per-process singleton.** In a process whose adapter already enables the agent, a handler you build yourself can resolve to a different singleton (a sync module-load context returns `SyncGuardAgentHandler`; the middleware's async init returns `GuardAgentHandler`), so events sent through yours never reach the dashboard. Configure the `agent_*` fields on `SecurityConfig` instead.
 * **Keep `buffer_size` small.** The SaaS ingestion endpoint caps request bodies at 256 KiB; a large buffer flushing a giant batch triggers a 413 and the split-or-drop cascade. The default of 100 is a safe ceiling for typical event sizes.
-* **`True` from `send_events` / `send_metrics` means accepted OR permanently dropped.** Permanent rejections (400/403/404/422) are dropped without requeue by design; only `False` (transient failure) requeues and retains Redis keys. A `True` return alone does not prove the events reached the dashboard.
+* **`True` from `send_events` / `send_metrics` means accepted OR permanently dropped.** Permanent rejections (400/401/403/404/422) are dropped without requeue by design; only `False` (transient failure) requeues and retains Redis keys. A `True` return alone does not prove the events reached the dashboard.
 * **Do not call the transport directly.** Normalization, retry, circuit breaking, and Redis bookkeeping live in the handler; bypassing it loses all of that.
 
 ## Related Projects

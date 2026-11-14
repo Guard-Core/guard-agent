@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import logging
+import time
 from collections.abc import Iterable, Mapping
 from typing import NoReturn
 
@@ -11,6 +12,7 @@ from guard_agent._transport_lifecycle import TransportLifecycleMixin
 from guard_agent._version import __version__ as _AGENT_VERSION
 from guard_agent.encryption import EncryptionError
 from guard_agent.exceptions import (
+    AuthenticationRejectedError,
     GuardAgentError,
     PayloadTooLargeError,
     PermanentClientError,
@@ -26,6 +28,7 @@ from guard_agent.utils import (
 )
 
 _NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
+_AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
 
 
 def _iterate(value: object) -> Iterable[object]:
@@ -51,6 +54,7 @@ class ETaggedResponse(dict[str, JsonValue]):
 class TransportResponseMixin:
     logger: logging.Logger
     _odd_success_body_warned: bool = False
+    _auth_rejection_logged_at: float | None = None
 
     def _log_request_error(self, method: str, url: str, exc: Exception) -> None:
         """Classify and log a request-level exception."""
@@ -63,6 +67,18 @@ class TransportResponseMixin:
         else:
             label = "Unexpected error"
         self.logger.error(f"{label} for {method} {url}: {type(exc).__name__}: {exc!r}")
+
+    def _log_auth_rejection_once_per_window(self, url: object, reason: str) -> None:
+        now = time.monotonic()
+        last = self._auth_rejection_logged_at
+        if last is not None and now - last < _AUTH_REJECTION_LOG_WINDOW_SECONDS:
+            return
+        self._auth_rejection_logged_at = now
+        self.logger.error(
+            f"Authentication rejected (401) for {url}: {reason}; dropping the "
+            f"batch, later batches are still sent (logged once per "
+            f"{_AUTH_REJECTION_LOG_WINDOW_SECONDS:.0f}s)"
+        )
 
     def _warn_odd_success_body(self, response: httpx.Response, shape: str) -> None:
         if self._odd_success_body_warned:
@@ -129,7 +145,9 @@ class TransportResponseMixin:
             raise RateLimitedError(retry_after_seconds)
 
         elif response.status_code == 401:
-            raise Exception(f"Authentication failed: {response.status_code}")
+            error_text = summarize_response_body(response.text)
+            self._log_auth_rejection_once_per_window(response.url, error_text)
+            raise AuthenticationRejectedError(error_text)
 
         elif response.status_code in _NON_RETRYABLE_STATUS_CODES:
             error_text = summarize_response_body(response.text)

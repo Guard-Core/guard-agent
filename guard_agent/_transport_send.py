@@ -9,7 +9,11 @@ from guard_agent._transport_dispatch import (
     TransportDispatchMixin,
 )
 from guard_agent._version import __version__ as _AGENT_VERSION
-from guard_agent.exceptions import PayloadTooLargeError, PermanentClientError
+from guard_agent.exceptions import (
+    AuthenticationRejectedError,
+    PayloadTooLargeError,
+    PermanentClientError,
+)
 from guard_agent.models import (
     AgentConfig,
     AgentStatus,
@@ -141,14 +145,18 @@ class TransportSendMixin(TransportDispatchMixin):
     def _drop_permanent_rejection(
         self, items: list, error: PermanentClientError, data_type: str
     ) -> None:
-        self.logger.warning(
-            f"Dropping {data_type} batch of {len(items)} item(s); "
-            f"permanently rejected ({error.status_code}): {error.detail}"
-        )
+        stage = "transport_send"
+        if isinstance(error, AuthenticationRejectedError):
+            stage = "transport_auth_rejected"
+        else:
+            self.logger.warning(
+                f"Dropping {data_type} batch of {len(items)} item(s); "
+                f"permanently rejected ({error.status_code}): {error.detail}"
+            )
         self.requests_failed += 1
         self.items_dropped_permanently += len(items)
         self._fire_error_hook(
-            "transport_send",
+            stage,
             error,
             {"data_type": data_type, "item_count": len(items)},
         )
@@ -386,10 +394,11 @@ class TransportSendMixin(TransportDispatchMixin):
             except RateLimitedError as e:
                 await self._back_off_after_rate_limited_get(e, endpoint, attempt)
             except PermanentClientError as e:
-                self.logger.warning(
-                    f"GET {endpoint} permanently rejected ({e.status_code}); "
-                    f"not retrying"
-                )
+                if not isinstance(e, AuthenticationRejectedError):
+                    self.logger.warning(
+                        f"GET {endpoint} permanently rejected ({e.status_code}); "
+                        f"not retrying"
+                    )
                 self.requests_failed += 1
                 return None
             except Exception as e:

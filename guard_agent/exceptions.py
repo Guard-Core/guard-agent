@@ -7,7 +7,7 @@ class BufferFullError(GuardAgentError):
 
 
 class PermanentClientError(GuardAgentError):
-    """Raised on a non-retryable 4xx (400/403/404/422).
+    """Raised on a non-retryable 4xx (400/401/403/404/422).
 
     The batch must be dropped, not retried.
     """
@@ -26,3 +26,10 @@ class PayloadTooLargeError(PermanentClientError):
 
     def __init__(self, detail: str = "") -> None:
         super().__init__(413, detail)
+
+
+class AuthenticationRejectedError(PermanentClientError):
+    """Raised on HTTP 401. The batch is dropped, the agent keeps running."""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(401, detail)

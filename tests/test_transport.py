@@ -882,8 +882,14 @@ class TestHTTPTransport:
         mock_response.status_code = 401
         mock_response.url = "http://test.com"
 
-        with pytest.raises(Exception, match="Authentication failed: 401"):
+        mock_response.text = "Invalid payload signature"
+
+        from guard_agent.exceptions import AuthenticationRejectedError
+
+        with pytest.raises(AuthenticationRejectedError) as exc_info:
             await transport._handle_response(mock_response)
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Invalid payload signature"
 
     @pytest.mark.asyncio
     async def test_handle_response_403_forbidden(

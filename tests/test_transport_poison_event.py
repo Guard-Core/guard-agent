@@ -194,3 +194,21 @@ async def test_a_clean_flush_never_runs_the_isolation(encrypted: bool) -> None:
     assert host.events_sent == 2
     assert spy.call_count == 0
     assert captured == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+async def test_a_non_finite_metric_value_serializes_on_both_paths(
+    value: float,
+) -> None:
+    # send_metrics has no per-item isolation: a metric is safe only while both
+    # serializers accept every float; allow_nan=False would make NaN a poison.
+    from guard_agent.encryption import dump_encrypted_json
+    from guard_agent.models import SecurityMetric
+    from guard_agent.utils import safe_json_serialize
+
+    metric = SecurityMetric(
+        timestamp=datetime.now(timezone.utc), metric_type="response_time", value=value
+    ).model_dump()
+
+    assert "value" in dump_encrypted_json(metric)
+    assert "value" in await safe_json_serialize(metric)

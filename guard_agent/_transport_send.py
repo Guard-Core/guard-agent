@@ -35,6 +35,8 @@ from guard_agent.utils import (
 )
 
 _MAX_RETRY_AFTER_SECONDS = 300.0
+_Settle = Callable[[], Awaitable[None]]
+_Send = Callable[[list, list, _Settle | None], Awaitable[bool]]
 _ENCRYPTION_ERROR_LOG_WINDOW_SECONDS = 300.0
 _T = TypeVar("_T")
 
@@ -61,16 +63,25 @@ class TransportSendMixin(TransportDispatchMixin):
         Returns False only on transient failure, so the caller requeues and
         retains the Redis keys for retry.
         """
-        ok, _dropped = await self._send_events_reporting_drops(events)
-        return ok
+        return await self._send_events_trimming(list(events), [], None)
 
     async def _send_events_reporting_drops(
-        self, events: list[SecurityEvent]
-    ) -> tuple[bool, list[SecurityEvent]]:
-        """Send events; also return the ones dropped for good (the flush's call)."""
-        return await self._reporting_drops(events, self._send_events_trimming)
+        self,
+        events: list[SecurityEvent],
+        dropped: list[SecurityEvent],
+        settle: _Settle | None,
+    ) -> bool:
+        """The flush's send: `events` is never changed; each event dropped for
+        good is appended to `dropped` at the moment it is dropped, and `settle`
+        is awaited whenever drops are known before the network send."""
+        return await self._send_events_trimming(list(events), dropped, settle)
 
-    async def _send_events_trimming(self, events: list[SecurityEvent]) -> bool:
+    async def _send_events_trimming(
+        self,
+        events: list[SecurityEvent],
+        dropped: list[SecurityEvent],
+        settle: _Settle | None,
+    ) -> bool:
         """The send; `events` is a working list that loses the items it drops."""
         if not events:
             return True
@@ -86,14 +97,16 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_batch("/api/v1/events", batch, "events", events)
+            return await self._send_batch(
+                "/api/v1/events", batch, "events", events, dropped, settle
+            )
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
-                events, e, "events", self.send_events
+                events, e, "events", self._send_events_trimming, dropped, settle
             )
         except PermanentClientError as e:
-            self._drop_permanent_rejection(events, e, "events")
+            self._drop_permanent_rejection(events, e, "events", dropped)
             return True
         except Exception as e:
             self.logger.error(f"Failed to send events: {str(e)}")
@@ -102,16 +115,23 @@ class TransportSendMixin(TransportDispatchMixin):
 
     async def send_metrics(self, metrics: list[SecurityMetric]) -> bool:
         """Send metrics to the SaaS platform; `metrics` is never changed."""
-        ok, _dropped = await self._send_metrics_reporting_drops(metrics)
-        return ok
+        return await self._send_metrics_trimming(list(metrics), [], None)
 
     async def _send_metrics_reporting_drops(
-        self, metrics: list[SecurityMetric]
-    ) -> tuple[bool, list[SecurityMetric]]:
-        """Send metrics; also return the ones dropped for good (the flush's call)."""
-        return await self._reporting_drops(metrics, self._send_metrics_trimming)
+        self,
+        metrics: list[SecurityMetric],
+        dropped: list[SecurityMetric],
+        settle: _Settle | None,
+    ) -> bool:
+        """The flush's send, as `_send_events_reporting_drops` for metrics."""
+        return await self._send_metrics_trimming(list(metrics), dropped, settle)
 
-    async def _send_metrics_trimming(self, metrics: list[SecurityMetric]) -> bool:
+    async def _send_metrics_trimming(
+        self,
+        metrics: list[SecurityMetric],
+        dropped: list[SecurityMetric],
+        settle: _Settle | None,
+    ) -> bool:
         """The send; `metrics` is a working list that loses the items it drops."""
         if not metrics:
             return True
@@ -127,34 +147,29 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_batch("/api/v1/metrics", batch, "metrics", metrics)
+            return await self._send_batch(
+                "/api/v1/metrics", batch, "metrics", metrics, dropped, settle
+            )
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
-                metrics, e, "metrics", self.send_metrics
+                metrics, e, "metrics", self._send_metrics_trimming, dropped, settle
             )
         except PermanentClientError as e:
-            self._drop_permanent_rejection(metrics, e, "metrics")
+            self._drop_permanent_rejection(metrics, e, "metrics", dropped)
             return True
         except Exception as e:
             self.logger.error(f"Failed to send metrics: {str(e)}")
             self.requests_failed += 1
             return False
 
-    async def _reporting_drops(
-        self, items: list, send_trimming: Callable[[list], Awaitable[bool]]
-    ) -> tuple[bool, list]:
-        """Run a send on a copy of `items`; return its outcome and what it dropped."""
-        working = list(items)
-        ok = await send_trimming(working)
-        alive = {id(i) for i in working}
-        return ok, [i for i in items if id(i) not in alive]
-
-    def _dump_batch(self, batch: EventBatch, data_type: str, items: list) -> dict:
+    def _dump_batch(
+        self, batch: EventBatch, data_type: str, items: list, dropped: list
+    ) -> dict:
         """The batch as a dict; an item whose own dump raises is dropped first.
 
-        `items` is the working list: the dropped items leave it. A failure
-        that no single item explains is raised as before.
+        `items` is the working list: the dropped items leave it and join
+        `dropped`. A failure that no single item explains is raised as before.
         """
         try:
             return batch.model_dump()
@@ -162,33 +177,57 @@ class TransportSendMixin(TransportDispatchMixin):
             good = self._without_unserializable_items(items, data_type)
             if len(good) == len(items):
                 raise
+            kept = {id(i) for i in good}
+            dropped.extend(i for i in items if id(i) not in kept)
             items[:] = good
             return batch.model_copy(update={data_type: good}).model_dump()
 
     async def _send_batch(
-        self, endpoint: str, batch: EventBatch, data_type: str, items: list
+        self,
+        endpoint: str,
+        batch: EventBatch,
+        data_type: str,
+        items: list,
+        dropped: list,
+        settle: _Settle | None,
     ) -> bool:
-        """Send a batch; whatever the outcome, `items` keeps only the undropped."""
-        data = self._dump_batch(batch, data_type, items)
+        """Send a batch; whatever the outcome, `items` keeps only the undropped
+        and every item dropped on the way is in `dropped`."""
+        data = self._dump_batch(batch, data_type, items, dropped)
+        if dropped and settle:
+            await settle()
         if not items:
             return True
-        sent = list(data[data_type])
+        pairs = list(zip(items, data[data_type], strict=True))
+        reported: set[int] = set()
+
+        def note_drops() -> None:
+            alive = {id(d) for d in data[data_type]}
+            gone = [i for i, d in pairs if id(d) not in alive and id(i) not in reported]
+            reported.update(id(i) for i in gone)
+            dropped.extend(gone)
+            items[:] = [i for i, d in pairs if id(d) in alive]
+
+        async def report_drops() -> None:
+            note_drops()
+            if settle:
+                await settle()
+
         try:
-            return await self._send_with_retry(endpoint, data, data_type)
+            return await self._send_with_retry(
+                endpoint, data, data_type, on_drop=report_drops
+            )
         finally:
-            remaining = data[data_type]
-            if len(remaining) != len(sent):
-                alive = {id(d) for d in remaining}
-                items[:] = [
-                    i for i, d in zip(items, sent, strict=True) if id(d) in alive
-                ]
+            note_drops()
 
     async def _split_or_drop_on_payload_too_large(
         self,
         items: list,
         error: PayloadTooLargeError,
         data_type: str,
-        send_half: Callable[[list], Awaitable[bool]],
+        send_half: _Send,
+        dropped: list,
+        settle: _Settle | None,
     ) -> bool:
         if len(items) <= 1:
             self.logger.warning(
@@ -197,6 +236,7 @@ class TransportSendMixin(TransportDispatchMixin):
             )
             self.requests_failed += 1
             self.items_dropped_permanently += len(items)
+            dropped.extend(items)
             self._fire_error_hook(
                 "transport_send",
                 error,
@@ -204,12 +244,12 @@ class TransportSendMixin(TransportDispatchMixin):
             )
             return True
         midpoint = len(items) // 2
-        left = await send_half(items[:midpoint])
-        right = await send_half(items[midpoint:])
+        left = await send_half(items[:midpoint], dropped, settle)
+        right = await send_half(items[midpoint:], dropped, settle)
         return left and right
 
     def _drop_permanent_rejection(
-        self, items: list, error: PermanentClientError, data_type: str
+        self, items: list, error: PermanentClientError, data_type: str, dropped: list
     ) -> None:
         stage = "transport_send"
         if isinstance(error, AuthenticationRejectedError):
@@ -221,6 +261,7 @@ class TransportSendMixin(TransportDispatchMixin):
             )
         self.requests_failed += 1
         self.items_dropped_permanently += len(items)
+        dropped.extend(items)
         self._fire_error_hook(
             stage,
             error,
@@ -354,14 +395,19 @@ class TransportSendMixin(TransportDispatchMixin):
         data: Mapping[str, object],
         data_type: str,
         limiter: RateLimiter | None = None,
+        on_drop: _Settle | None = None,
     ) -> bool:
-        """Send data with retry logic and circuit breaker."""
+        """Send data with retry logic and circuit breaker.
+
+        `on_drop` is awaited right after poison items leave `data`, before
+        the batch is posted.
+        """
         limiter = limiter or self.rate_limiter
         try:
             prepared = await self._prepare_encrypted_post(endpoint, data)
         except SerializationError as e:
             return await self._send_after_unserializable(
-                endpoint, data, data_type, limiter, e
+                endpoint, data, data_type, limiter, e, on_drop
             )
         except EncryptionError as e:
             self._abort_failed_preparation(endpoint, data_type, e)
@@ -390,12 +436,17 @@ class TransportSendMixin(TransportDispatchMixin):
         data_type: str,
         limiter: RateLimiter,
         error: SerializationError,
+        on_drop: _Settle | None,
     ) -> bool:
         """Drop the poison events and send the rest, or drop the whole batch."""
         if self._drop_unserializable_items_in_place(data):
+            if on_drop:
+                await on_drop()
             if not (data.get("events") or data.get("metrics")):
                 return True
-            return await self._send_with_retry(endpoint, data, data_type, limiter)
+            return await self._send_with_retry(
+                endpoint, data, data_type, limiter, on_drop
+            )
         # No single event is to blame (the envelope itself failed), so the
         # whole batch is dropped.
         events = data.get("events")
@@ -404,6 +455,8 @@ class TransportSendMixin(TransportDispatchMixin):
             len(metrics) if isinstance(metrics, list) else 0
         )
         self._drop_unserializable_batch(endpoint, data_type, error, total)
+        if isinstance(data, dict):
+            data.update({"events": [], "metrics": []})
         return True
 
     def _abort_failed_preparation(

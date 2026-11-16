@@ -6,6 +6,7 @@ from typing import TypeVar
 
 from guard_agent._json_types import JsonValue
 from guard_agent._transport_dispatch import (
+    NOTHING_POSTED,
     ETaggedResponse,
     NotModifiedResponse,
     TransportDispatchMixin,
@@ -342,6 +343,8 @@ class TransportSendMixin(TransportDispatchMixin):
         self, result: dict[str, JsonValue] | bool, data_type: str
     ) -> bool | None:
         """Return True (accepted), False (partial failure), or None (retry)."""
+        if result is NOTHING_POSTED:
+            return True
         if isinstance(result, dict):
             self._account_server_verdict(result)
         if isinstance(result, dict) and (

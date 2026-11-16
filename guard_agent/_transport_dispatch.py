@@ -31,6 +31,9 @@ from guard_agent.utils import (
 )
 
 _NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
+# What a plain POST answers when every item of the batch was poison: the
+# caller sees success (nothing is left to send) but no request went out.
+NOTHING_POSTED: dict[str, JsonValue] = {}
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
 
 
@@ -490,7 +493,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
         except SerializationError as e:
             if self._drop_unserializable_items_in_place(data):
                 if not (data.get("events") or data.get("metrics")):
-                    return True
+                    return NOTHING_POSTED
                 return await self._post_unencrypted(url, data)
             self.logger.error(
                 f"Aborting POST to {url}; "

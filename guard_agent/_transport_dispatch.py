@@ -6,7 +6,7 @@ import time
 from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import ClassVar, NoReturn
+from typing import ClassVar, Generic, NoReturn, TypeVar
 
 import httpx
 
@@ -35,14 +35,34 @@ _NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
 # What a plain POST answers when every item of the batch was poison: the
 # caller sees success (nothing is left to send) but no request went out.
 NOTHING_POSTED: dict[str, JsonValue] = {}
+
+
+_T = TypeVar("_T")
+
+
+class OwnedByTask(Generic[_T]):
+    """A record of the running flush, writable only by the task that set it.
+
+    A task spawned during the send inherits the ContextVar that holds this, so
+    every write checks that it comes from the owner.
+    """
+
+    def __init__(self, value: _T) -> None:
+        self.owner = asyncio.current_task()
+        self.value = value
+
+    def writable(self) -> bool:
+        return asyncio.current_task() is self.owner
+
+
 # The drop counts (by kind) of the flush running in this context: a drop made
-# while a flush sends is added to it, so each flush reads only its own drops.
-FLUSH_DROPS: ContextVar[dict[str, int] | None] = ContextVar(
+# by the flush's own task while it sends is added to it.
+FLUSH_DROPS: ContextVar[OwnedByTask[dict[str, int]] | None] = ContextVar(
     "guard_agent_flush_drops", default=None
 )
 # The items of the running flush whose POST the server accepted, filled as each
 # POST returns so a later half's cancellation cannot make them be replayed.
-FLUSH_ACCEPTED: ContextVar[list | None] = ContextVar(
+FLUSH_ACCEPTED: ContextVar[OwnedByTask[list] | None] = ContextVar(
     "guard_agent_flush_accepted", default=None
 )
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
@@ -225,14 +245,15 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
 
     def _note_accepted(self, items: list) -> None:
         accepted = FLUSH_ACCEPTED.get()
-        if accepted is not None:
-            accepted.extend(items)
+        if accepted is not None and accepted.writable():
+            accepted.value.extend(items)
 
     def _count_dropped_for_good(self, count: int, kind: str) -> None:
         self.items_dropped_permanently += count
         flush_drops = FLUSH_DROPS.get()
-        if flush_drops is not None:
-            flush_drops[kind] = flush_drops.get(kind, 0) + count
+        if flush_drops is not None and flush_drops.writable():
+            counts = flush_drops.value
+            counts[kind] = counts.get(kind, 0) + count
 
     def _without_unserializable_items(self, items: list, data_type: str) -> list:
         """Drop the items the send path could never serialize, keep the rest.

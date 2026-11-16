@@ -4,7 +4,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from guard_agent._transport_dispatch import FLUSH_ACCEPTED, FLUSH_DROPS
+from guard_agent._transport_dispatch import FLUSH_ACCEPTED, FLUSH_DROPS, OwnedByTask
 from guard_agent._transport_lifecycle import TransportLifecycleMixin
 from guard_agent._transport_send import TransportSendMixin
 from guard_agent.buffer import EventBuffer
@@ -307,8 +307,8 @@ class FlushMixin:
         A stand-in transport drops nothing.
         """
         if isinstance(self.transport, TransportSendMixin):
-            token = FLUSH_DROPS.set(held.drops)
-            accepted_token = FLUSH_ACCEPTED.set(held.accepted)
+            token = FLUSH_DROPS.set(OwnedByTask(held.drops))
+            accepted_token = FLUSH_ACCEPTED.set(OwnedByTask(held.accepted))
             try:
                 return await self.transport._send_events_reporting_drops(
                     held.items, held.dropped, settle
@@ -323,8 +323,8 @@ class FlushMixin:
     ) -> bool:
         """Send what is held; the real transport fills `held.dropped` as it drops."""
         if isinstance(self.transport, TransportSendMixin):
-            token = FLUSH_DROPS.set(held.drops)
-            accepted_token = FLUSH_ACCEPTED.set(held.accepted)
+            token = FLUSH_DROPS.set(OwnedByTask(held.drops))
+            accepted_token = FLUSH_ACCEPTED.set(OwnedByTask(held.accepted))
             try:
                 return await self.transport._send_metrics_reporting_drops(
                     held.items, held.dropped, settle

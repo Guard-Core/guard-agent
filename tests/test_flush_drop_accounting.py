@@ -211,3 +211,83 @@ async def test_a_send_spawned_during_a_flush_is_not_counted_as_the_flushs() -> N
     await host._flush_events()
 
     assert (host.events_sent, host.events_failed) == (1, 0)
+
+
+def _spawning_post(spawned: Any) -> Any:
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            await asyncio.ensure_future(spawned())
+        return _answer(200)
+
+    return post
+
+
+async def test_a_spawned_events_poison_is_not_charged_to_the_flush() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a")])
+    other = [_event("x"), _event("p", extra={"k": _GoesBad(0)})]
+    client.post = _spawning_post(lambda: host.transport.send_events(other))
+
+    await host._flush_events()
+
+    assert (host.events_sent, host.events_failed) == (1, 0)
+
+
+async def test_a_spawned_events_server_drop_is_not_charged_to_the_flush() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a")])
+    other = [_event("x"), _event("y")]
+    body = {"success": True, "events_dropped_invalid_timestamp": 1}
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            await asyncio.ensure_future(host.transport.send_events(other))
+            return _answer(200)
+        return _answer_with(body)
+
+    client.post = post
+
+    await host._flush_events()
+
+    assert (host.events_sent, host.events_failed) == (1, 0)
+
+
+async def test_a_spawned_metrics_poison_is_not_charged_to_the_flush() -> None:
+    host, client, _captured = _setup(False)
+    await host.buffer.add_metric(_metric(a="1"))
+    other = [_metric(x="1"), _metric(p=_GoesBad(0))]
+    client.post = _spawning_post(lambda: host.transport.send_metrics(other))
+
+    await host._flush_metrics()
+
+    assert (host.metrics_sent, host.metrics_failed) == (1, 0)
+
+
+async def test_a_spawned_metrics_rejection_is_not_charged_to_the_flush() -> None:
+    # The server reports a metrics drop as a rejection (a 413 on one item), not
+    # as an events_dropped answer, which is always counted as an event.
+    host, client, _captured = _setup(False)
+    await host.buffer.add_metric(_metric(a="1"))
+    other = [_metric(x="1")]
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            await asyncio.ensure_future(host.transport.send_metrics(other))
+            return _answer(200)
+        return _answer(413)
+
+    client.post = post
+
+    await host._flush_metrics()
+
+    assert (host.metrics_sent, host.metrics_failed) == (1, 0)

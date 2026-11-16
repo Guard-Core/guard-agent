@@ -69,7 +69,7 @@ class _Held:
         kept, kept_keys, accepted_keys = _without_dropped(
             self.items, self.keys, self.accepted
         )
-        total = len(self.accepted)
+        total = len(accepted_keys)  # only items this flush holds
         self.items, self.keys = kept, kept_keys
         self.accepted.clear()
         lost = min(total, max(0, self.drops.get(kind, 0) - self.counted))

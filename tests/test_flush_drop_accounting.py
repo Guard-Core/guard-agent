@@ -191,3 +191,23 @@ async def test_a_cancel_in_the_last_confirm_leaves_the_failure_state_reset() -> 
     assert host.events_sent == 1
     assert (host._events_failure_streak, host._events_retry_after) == (0, 0.0)
     assert len(redis.store) == 0
+
+
+async def test_a_send_spawned_during_a_flush_is_not_counted_as_the_flushs() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a")])
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            other = [_event("x"), _event("y"), _event("z")]
+            await asyncio.ensure_future(host.transport.send_events(other))
+        return _answer(200)
+
+    client.post = post
+
+    await host._flush_events()
+
+    assert (host.events_sent, host.events_failed) == (1, 0)

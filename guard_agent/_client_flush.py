@@ -4,7 +4,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from guard_agent._transport_dispatch import FLUSH_DROPS
+from guard_agent._transport_dispatch import FLUSH_ACCEPTED, FLUSH_DROPS
 from guard_agent._transport_lifecycle import TransportLifecycleMixin
 from guard_agent._transport_send import TransportSendMixin
 from guard_agent.buffer import EventBuffer
@@ -48,6 +48,8 @@ class _Held:
         self.dropped: list = []
         self.counted = 0
         self.drops: dict[str, int] = {}
+        self.accepted: list = []
+        self.delivered = 0
 
     def delivered_and_lost(self, kind: str) -> tuple[int, int]:
         """What this flush's accepted batch delivered and what it lost.
@@ -57,6 +59,23 @@ class _Held:
         """
         lost = min(len(self.items), max(0, self.drops.get(kind, 0) - self.counted))
         return len(self.items) - lost, lost
+
+    def take_accepted(self, kind: str) -> tuple[int, int, list[str]]:
+        """Take the items the server accepted out of what is held.
+
+        Returns how many were delivered, how many the server then dropped (the
+        drops reported so far, less those counted), and their Redis keys.
+        """
+        kept, kept_keys, accepted_keys = _without_dropped(
+            self.items, self.keys, self.accepted
+        )
+        total = len(self.accepted)
+        self.items, self.keys = kept, kept_keys
+        self.accepted.clear()
+        lost = min(total, max(0, self.drops.get(kind, 0) - self.counted))
+        self.counted += lost
+        self.delivered += total
+        return total - lost, lost, accepted_keys
 
     def take_reported_drops(self) -> list[str]:
         """Take the reported poison out of what is held; return their keys."""
@@ -172,15 +191,14 @@ class FlushMixin:
         except BaseException as caught:
             success = False
             exc = caught
-        dropped_keys = self._take_dropped_events(held)
+        dropped_keys = self._take_settled_events(held)
         events, event_keys = held.items, held.keys
 
         if success:
             sent, lost = held.delivered_and_lost("events")
             self.events_sent += sent
             self.events_failed += lost
-            await self._confirm_event_keys_shielded(dropped_keys + event_keys)
-            self.logger.debug(f"Flushed {len(events)} events")
+            self.logger.debug(f"Flushed {held.delivered + len(events)} events")
             if self._events_failure_streak:
                 self.logger.warning(
                     f"Events flush recovered after "
@@ -189,6 +207,8 @@ class FlushMixin:
             self._events_failure_streak = 0
             self._quota_refusal_streaks["events"] = 0
             self._events_retry_after = 0.0
+            # Last: a cancellation here has nothing left to skip but the delete.
+            await self._confirm_event_keys_shielded(dropped_keys + event_keys)
             return
 
         await self._confirm_event_keys_shielded(dropped_keys)
@@ -235,15 +255,14 @@ class FlushMixin:
         except BaseException as caught:
             success = False
             exc = caught
-        dropped_keys = self._take_dropped_metrics(held)
+        dropped_keys = self._take_settled_metrics(held)
         metrics, metric_keys = held.items, held.keys
 
         if success:
             sent, lost = held.delivered_and_lost("metrics")
             self.metrics_sent += sent
             self.metrics_failed += lost
-            await self._confirm_metric_keys_shielded(dropped_keys + metric_keys)
-            self.logger.debug(f"Flushed {len(metrics)} metrics")
+            self.logger.debug(f"Flushed {held.delivered + len(metrics)} metrics")
             if self._metrics_failure_streak:
                 self.logger.warning(
                     f"Metrics flush recovered after "
@@ -252,6 +271,8 @@ class FlushMixin:
             self._metrics_failure_streak = 0
             self._quota_refusal_streaks["metrics"] = 0
             self._metrics_retry_after = 0.0
+            # Last: a cancellation here has nothing left to skip but the delete.
+            await self._confirm_metric_keys_shielded(dropped_keys + metric_keys)
             return
 
         await self._confirm_metric_keys_shielded(dropped_keys)
@@ -287,12 +308,14 @@ class FlushMixin:
         """
         if isinstance(self.transport, TransportSendMixin):
             token = FLUSH_DROPS.set(held.drops)
+            accepted_token = FLUSH_ACCEPTED.set(held.accepted)
             try:
                 return await self.transport._send_events_reporting_drops(
                     held.items, held.dropped, settle
                 )
             finally:
                 FLUSH_DROPS.reset(token)
+                FLUSH_ACCEPTED.reset(accepted_token)
         return bool(await self.transport.send_events(held.items))
 
     async def _send_metrics_reporting_drops(
@@ -301,12 +324,14 @@ class FlushMixin:
         """Send what is held; the real transport fills `held.dropped` as it drops."""
         if isinstance(self.transport, TransportSendMixin):
             token = FLUSH_DROPS.set(held.drops)
+            accepted_token = FLUSH_ACCEPTED.set(held.accepted)
             try:
                 return await self.transport._send_metrics_reporting_drops(
                     held.items, held.dropped, settle
                 )
             finally:
                 FLUSH_DROPS.reset(token)
+                FLUSH_ACCEPTED.reset(accepted_token)
         return bool(await self.transport.send_metrics(held.items))
 
     def _take_dropped_events(self, held: _Held) -> list[str]:
@@ -316,6 +341,14 @@ class FlushMixin:
         self.events_failed += len(held.dropped)
         return held.take_reported_drops()
 
+    def _take_settled_events(self, held: _Held) -> list[str]:
+        """Count what a send dropped or had accepted, and return those keys."""
+        keys = self._take_dropped_events(held)
+        sent, lost, accepted_keys = held.take_accepted("events")
+        self.events_sent += sent
+        self.events_failed += lost
+        return keys + accepted_keys
+
     async def _confirm_event_keys_shielded(self, keys: list[str]) -> None:
         """Delete keys; a cancellation cannot leave one behind."""
         if keys:
@@ -323,7 +356,7 @@ class FlushMixin:
 
     async def _settle_dropped_events(self, held: _Held) -> None:
         """Count and delete the events a send dropped for good, once."""
-        await self._confirm_event_keys_shielded(self._take_dropped_events(held))
+        await self._confirm_event_keys_shielded(self._take_settled_events(held))
 
     def _take_dropped_metrics(self, held: _Held) -> list[str]:
         """Count the metrics a send dropped for good, once, and take them out of
@@ -332,6 +365,14 @@ class FlushMixin:
         self.metrics_failed += len(held.dropped)
         return held.take_reported_drops()
 
+    def _take_settled_metrics(self, held: _Held) -> list[str]:
+        """Count what a send dropped or had accepted, and return those keys."""
+        keys = self._take_dropped_metrics(held)
+        sent, lost, accepted_keys = held.take_accepted("metrics")
+        self.metrics_sent += sent
+        self.metrics_failed += lost
+        return keys + accepted_keys
+
     async def _confirm_metric_keys_shielded(self, keys: list[str]) -> None:
         """Delete keys; a cancellation cannot leave one behind."""
         if keys:
@@ -339,7 +380,7 @@ class FlushMixin:
 
     async def _settle_dropped_metrics(self, held: _Held) -> None:
         """Count and delete the metrics a send dropped for good, once."""
-        await self._confirm_metric_keys_shielded(self._take_dropped_metrics(held))
+        await self._confirm_metric_keys_shielded(self._take_settled_metrics(held))
 
     def _quota_refusal_limit_reached(self, kind: str, refused: bool) -> bool:
         """Count consecutive flushes the server refused for quota.

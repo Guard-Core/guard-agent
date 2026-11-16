@@ -40,6 +40,11 @@ NOTHING_POSTED: dict[str, JsonValue] = {}
 FLUSH_DROPS: ContextVar[dict[str, int] | None] = ContextVar(
     "guard_agent_flush_drops", default=None
 )
+# The items of the running flush whose POST the server accepted, filled as each
+# POST returns so a later half's cancellation cannot make them be replayed.
+FLUSH_ACCEPTED: ContextVar[list | None] = ContextVar(
+    "guard_agent_flush_accepted", default=None
+)
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
 
 
@@ -217,6 +222,11 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
     }
     _prepared_encrypted_posts: dict[int, _PreparedEncryptedPost]
     items_dropped_permanently: int = 0
+
+    def _note_accepted(self, items: list) -> None:
+        accepted = FLUSH_ACCEPTED.get()
+        if accepted is not None:
+            accepted.extend(items)
 
     def _count_dropped_for_good(self, count: int, kind: str) -> None:
         self.items_dropped_permanently += count

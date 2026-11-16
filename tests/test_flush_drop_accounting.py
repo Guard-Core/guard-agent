@@ -7,6 +7,9 @@ import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
+from tests.test_buffer import FakeRedisHandler
 from tests.test_transport_drop_reporting import (
     _answer,
     _CancelsTheFlushOnDelete,
@@ -74,12 +77,24 @@ async def test_a_second_events_flush_poison_is_not_counted_by_the_first() -> Non
     assert (host.events_sent, host.events_failed) == (3, 1)
 
 
+class _CancelsOnTheLastKey(_CancelsTheFlushOnDelete):
+    """Cancels the running flush only when the last stored key is deleted."""
+
+    last: str = ""
+
+    async def delete(self, namespace: str, key: str) -> int:
+        if f"{namespace}:{key}" != self.last:
+            return await FakeRedisHandler.delete(self, namespace, key)
+        return await super().delete(namespace, key)
+
+
 async def test_a_cancel_in_settle_after_an_accepted_post_still_counts() -> None:
     host, client, _captured = _setup(False)
-    redis = _CancelsTheFlushOnDelete()
+    redis = _CancelsOnTheLastKey()
     await host.buffer.initialize_redis(redis)
     await _fill(host, [_event("a"), _event("b")])
     assert len(redis.store) == 2
+    redis.last = list(redis.store)[-1]
     # The whole batch is too large, so it splits; "a" is accepted and "b" is too
     # large alone, so it is dropped after the last POST.
     codes = iter([413, 200, 413])
@@ -128,3 +143,51 @@ async def test_a_server_events_drop_is_not_counted_against_a_metrics_flush() -> 
     await host._flush_metrics()
 
     assert (host.metrics_sent, host.metrics_failed) == (2, 0)
+
+
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_an_accepted_413_half_is_counted_and_confirmed_before_the_next_post(
+    encrypted: bool,
+) -> None:
+    host, client, _captured = _setup(encrypted)
+    redis = FakeRedisHandler()
+    await host.buffer.initialize_redis(redis)
+    await _fill(host, [_event("a"), _event("b")])
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 3:
+            raise asyncio.CancelledError()
+        return _answer(413 if posts == 1 else 200)
+
+    client.post = post
+
+    with pytest.raises(asyncio.CancelledError):
+        await host._flush_events()
+
+    assert (host.events_sent, host.events_failed) == (1, 0)
+    assert len(redis.store) == 1
+    assert len(host.buffer.event_buffer) == 1
+
+
+async def test_a_cancel_in_the_last_confirm_leaves_the_failure_state_reset() -> None:
+    host, client, _captured = _setup(False)
+    redis = _CancelsTheFlushOnDelete()
+    await host.buffer.initialize_redis(redis)
+    await _fill(host, [_event("a")])
+    host._events_failure_streak = 2
+    host._events_retry_after = 1.0
+    client.post = AsyncMock(return_value=_answer(200))
+    redis.flush = asyncio.ensure_future(host._flush_events())
+
+    with pytest.raises(asyncio.CancelledError):
+        await redis.flush
+    await asyncio.gather(
+        *(t for t in asyncio.all_tasks() if t is not asyncio.current_task())
+    )
+
+    assert host.events_sent == 1
+    assert (host._events_failure_streak, host._events_retry_after) == (0, 0.0)
+    assert len(redis.store) == 0

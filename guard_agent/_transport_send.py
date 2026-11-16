@@ -98,9 +98,12 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_batch(
+            sent = await self._send_batch(
                 "/api/v1/events", batch, "events", events, dropped, settle
             )
+            if sent:
+                self._note_accepted(events)
+            return sent
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
@@ -148,9 +151,12 @@ class TransportSendMixin(TransportDispatchMixin):
                 guard_core_version=self.config.guard_core_version,
             )
 
-            return await self._send_batch(
+            sent = await self._send_batch(
                 "/api/v1/metrics", batch, "metrics", metrics, dropped, settle
             )
+            if sent:
+                self._note_accepted(metrics)
+            return sent
 
         except PayloadTooLargeError as e:
             return await self._split_or_drop_on_payload_too_large(
@@ -246,6 +252,8 @@ class TransportSendMixin(TransportDispatchMixin):
             return True
         midpoint = len(items) // 2
         left = await send_half(items[:midpoint], dropped, settle)
+        if settle:
+            await settle()
         right = await send_half(items[midpoint:], dropped, settle)
         return left and right
 

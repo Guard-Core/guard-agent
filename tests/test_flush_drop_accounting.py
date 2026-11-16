@@ -1,0 +1,130 @@
+"""Each flush counts its own drops, and a delivered batch before a cancel.
+
+These pins run the real buffer, flush mixin and transport on the plain path.
+"""
+
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+from tests.test_transport_drop_reporting import (
+    _answer,
+    _CancelsTheFlushOnDelete,
+    _fill,
+    _GoesBad,
+)
+from tests.test_transport_poison_event import _event, _setup
+from tests.test_transport_poison_kinds import _metric
+
+
+def _answer_with(body: dict[str, Any]) -> AsyncMock:
+    response = _answer(200)
+    response.json = MagicMock(return_value=body)
+    return response
+
+
+async def test_events_poison_is_not_counted_by_a_stalled_metrics_flush() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a"), _event("c", extra={"k": _GoesBad(0)}), _event("b")])
+    await host.buffer.add_metric(_metric(a="1"))
+    await host.buffer.add_metric(_metric(b="2"))
+    metrics_posting = asyncio.Event()
+    release_metrics = asyncio.Event()
+
+    async def post(url: str, *_args: Any, **_kwargs: Any) -> AsyncMock:
+        if "metrics" in url:
+            metrics_posting.set()
+            await release_metrics.wait()
+        return _answer(200)
+
+    client.post = post
+    stalled = asyncio.ensure_future(host._flush_metrics())
+    await metrics_posting.wait()
+    await host._flush_events()
+    release_metrics.set()
+    await stalled
+
+    assert (host.events_sent, host.events_failed) == (2, 1)
+    assert (host.metrics_sent, host.metrics_failed) == (2, 0)
+
+
+async def test_a_second_events_flush_poison_is_not_counted_by_the_first() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a1"), _event("a2")])
+    first_posting = asyncio.Event()
+    release_first = asyncio.Event()
+    posts = 0
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            first_posting.set()
+            await release_first.wait()
+        return _answer(200)
+
+    client.post = post
+    stalled = asyncio.ensure_future(host._flush_events())
+    await first_posting.wait()
+    await _fill(host, [_event("b"), _event("c", extra={"k": _GoesBad(0)})])
+    await host._flush_events()
+    release_first.set()
+    await stalled
+
+    assert (host.events_sent, host.events_failed) == (3, 1)
+
+
+async def test_a_cancel_in_settle_after_an_accepted_post_still_counts() -> None:
+    host, client, _captured = _setup(False)
+    redis = _CancelsTheFlushOnDelete()
+    await host.buffer.initialize_redis(redis)
+    await _fill(host, [_event("a"), _event("b")])
+    assert len(redis.store) == 2
+    # The whole batch is too large, so it splits; "a" is accepted and "b" is too
+    # large alone, so it is dropped after the last POST.
+    codes = iter([413, 200, 413])
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        return _answer(next(codes))
+
+    client.post = post
+    redis.flush = asyncio.ensure_future(host._flush_events())
+    try:
+        await redis.flush
+    except asyncio.CancelledError:
+        pass
+    await asyncio.gather(
+        *(t for t in asyncio.all_tasks() if t is not asyncio.current_task())
+    )
+
+    assert (host.events_sent, host.events_failed) == (1, 1)
+    assert len(redis.store) == 0
+
+
+async def test_server_drops_above_the_sent_never_make_sent_negative() -> None:
+    host, client, _captured = _setup(False)
+    await _fill(host, [_event("a"), _event("b")])
+    client.post = AsyncMock(
+        return_value=_answer_with(
+            {"success": True, "events_dropped_invalid_timestamp": 5}
+        )
+    )
+
+    await host._flush_events()
+
+    assert (host.events_sent, host.events_failed) == (0, 2)
+
+
+async def test_a_server_events_drop_is_not_counted_against_a_metrics_flush() -> None:
+    host, client, _captured = _setup(False)
+    await host.buffer.add_metric(_metric(a="1"))
+    await host.buffer.add_metric(_metric(b="2"))
+    client.post = AsyncMock(
+        return_value=_answer_with(
+            {"success": True, "events_dropped_invalid_timestamp": 1}
+        )
+    )
+
+    await host._flush_metrics()
+
+    assert (host.metrics_sent, host.metrics_failed) == (2, 0)

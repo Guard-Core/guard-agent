@@ -236,7 +236,7 @@ class TransportSendMixin(TransportDispatchMixin):
                 f"payload exceeds size cap even as a single item: {error.detail}"
             )
             self.requests_failed += 1
-            self.items_dropped_permanently += len(items)
+            self._count_dropped_for_good(len(items), data_type)
             dropped.extend(items)
             self._fire_error_hook(
                 "transport_send",
@@ -261,7 +261,7 @@ class TransportSendMixin(TransportDispatchMixin):
                 f"permanently rejected ({error.status_code}): {error.detail}"
             )
         self.requests_failed += 1
-        self.items_dropped_permanently += len(items)
+        self._count_dropped_for_good(len(items), data_type)
         dropped.extend(items)
         self._fire_error_hook(
             stage,
@@ -377,7 +377,7 @@ class TransportSendMixin(TransportDispatchMixin):
                 f"Server dropped {dropped} event(s) with a timestamp outside its "
                 f"accepted window; they are lost"
             )
-            self.items_dropped_permanently += dropped
+            self._count_dropped_for_good(dropped, "events")
         if result.get("quota_exceeded") is True:
             self.batches_refused_for_quota += 1
 
@@ -503,7 +503,7 @@ class TransportSendMixin(TransportDispatchMixin):
     ) -> None:
         """Warning, counter and hook for a batch dropped as unserializable."""
         self.requests_failed += 1
-        self.items_dropped_permanently += total
+        self._count_dropped_for_good(total, data_type)
         self.logger.warning(
             f"Dropping {data_type} batch of {total} item(s); the payload "
             f"cannot be serialized: {error}"

@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import ClassVar, NoReturn
 
@@ -34,6 +35,11 @@ _NON_RETRYABLE_STATUS_CODES = (400, 403, 404, 413, 422)
 # What a plain POST answers when every item of the batch was poison: the
 # caller sees success (nothing is left to send) but no request went out.
 NOTHING_POSTED: dict[str, JsonValue] = {}
+# The drop counts (by kind) of the flush running in this context: a drop made
+# while a flush sends is added to it, so each flush reads only its own drops.
+FLUSH_DROPS: ContextVar[dict[str, int] | None] = ContextVar(
+    "guard_agent_flush_drops", default=None
+)
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
 
 
@@ -212,6 +218,12 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
     _prepared_encrypted_posts: dict[int, _PreparedEncryptedPost]
     items_dropped_permanently: int = 0
 
+    def _count_dropped_for_good(self, count: int, kind: str) -> None:
+        self.items_dropped_permanently += count
+        flush_drops = FLUSH_DROPS.get()
+        if flush_drops is not None:
+            flush_drops[kind] = flush_drops.get(kind, 0) + count
+
     def _without_unserializable_items(self, items: list, data_type: str) -> list:
         """Drop the items the send path could never serialize, keep the rest.
 
@@ -245,7 +257,7 @@ class TransportDispatchMixin(TransportResponseMixin, TransportLifecycleMixin):
         self, data_type: str, error: Exception, count: int, encrypted: bool
     ) -> None:
         self.requests_failed += 1
-        self.items_dropped_permanently += count
+        self._count_dropped_for_good(count, data_type)
         self.logger.warning(
             f"Dropping {count} {data_type} item(s) that cannot be serialized: {error}"
         )

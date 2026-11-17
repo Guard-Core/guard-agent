@@ -21,7 +21,7 @@ from guard_core.models import SecurityConfig
 
 from guard_agent.models import AgentConfig
 
-REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6379"
+REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6538"
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore:coroutine .* was never awaited:RuntimeWarning"

@@ -12,7 +12,7 @@ from guard_agent.buffer import EventBuffer
 from guard_agent.models import AgentConfig, SecurityEvent, SecurityMetric
 
 PREFIX = "wp16agent:"
-REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6379"
+REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6538"
 
 
 def _buffer() -> EventBuffer:

@@ -33,6 +33,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from guard_core.detection_engine.compiler import (
+    shared_regex_executor as async_regex_executor,
+)
+from guard_core.sync.detection_engine.compiler import (
+    shared_regex_executor as sync_regex_executor,
+)
 
 from guard_agent.buffer import EventBuffer
 from guard_agent.client import GuardAgentHandler
@@ -103,6 +109,11 @@ def no_network_outside_loopback(request: pytest.FixtureRequest) -> Iterator[None
 def stop_the_sync_agents_the_suite_left_running() -> Iterator[None]:
     yield
     stop_every_running_sync_agent()
+    # The engine keeps one process-wide regex pool per tree whose non-daemon
+    # workers outlive the session; stop them so the thread guard sees only
+    # what a test really leaked.
+    sync_regex_executor().shutdown(wait=True)
+    async_regex_executor().shutdown(wait=True)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

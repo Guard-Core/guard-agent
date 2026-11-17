@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Generator
 from datetime import datetime, timezone
+from importlib.metadata import version
 from typing import Literal
 
 import pytest
@@ -22,6 +23,8 @@ from guard_agent.exceptions import BufferFullError
 from guard_agent.models import AgentConfig, SecurityEvent, SecurityMetric
 
 Policy = Literal["drop", "block", "raise"]
+
+ENGINE_MAJOR = int(version("guard-core").split(".")[0])
 
 
 def _event() -> SecurityEvent:
@@ -129,15 +132,27 @@ def test_engine_request_answers_normally_when_the_raise_policy_buffer_is_full(
     def root() -> dict[str, bool]:
         return {"ok": True}
 
-    with caplog.at_level(logging.ERROR), TestClient(app) as client:
+    with caplog.at_level(logging.WARNING), TestClient(app) as client:
         statuses = [client.get("/").status_code for _ in range(4)]
 
     assert statuses == [200, 200, 200, 200]
-    raised = [
-        record.exc_info[1]
-        for record in caplog.records
-        if record.name.startswith("guard_core") and record.exc_info
-    ]
-    assert any(isinstance(error, BufferFullError) for error in raised), (
-        "the engine never saw BufferFullError: the raise policy is still inert"
-    )
+    engine = [r for r in caplog.records if r.name.startswith("guard_core")]
+    if ENGINE_MAJOR < 5:
+        # shortcut: guard-core 4.x logs the raise with a traceback, so this
+        # branch goes when the agent lock moves to guard-core >= 5.0.0.
+        raised = [r.exc_info[1] for r in engine if r.exc_info]
+        assert any(isinstance(error, BufferFullError) for error in raised), (
+            "the engine never saw BufferFullError: the raise policy is still inert"
+        )
+        return
+    for kind in ("event", "metric"):
+        warned = [
+            r
+            for r in engine
+            if r.levelno == logging.WARNING
+            and f"agent's {kind} buffer is full" in r.getMessage()
+            and "buffer_overflow_policy is 'raise'" in r.getMessage()
+        ]
+        assert len(warned) == 1, f"expected one {kind} WARNING, got {len(warned)}"
+    assert not [r for r in engine if r.levelno >= logging.ERROR]
+    assert not [r for r in engine if r.exc_info]

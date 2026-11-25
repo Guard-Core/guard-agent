@@ -35,7 +35,8 @@ def test_concurrent_first_resolves_all_return_the_one_stored_id(
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=60)
+        assert not thread.is_alive(), thread.name
 
     assert len(returned) == 8
     assert len(set(returned)) == 1

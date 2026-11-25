@@ -35,13 +35,15 @@ def test_a_thread_started_by_a_test_and_still_alive_is_named(
         assert f"{name} (daemon={daemon})" in thread_guard.leaked_threads()
     finally:
         release.set()
-        thread.join()
+        thread.join(timeout=60)
+        assert not thread.is_alive(), thread.name
 
 
 def test_a_thread_that_has_finished_is_not_reported() -> None:
     thread = threading.Thread(target=lambda: None, name="guard-agent-finished")
     thread.start()
-    thread.join()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), thread.name
     assert not any("guard-agent-finished" in n for n in thread_guard.leaked_threads())
 
 
@@ -51,7 +53,8 @@ def test_a_plain_daemon_thread_is_not_reported() -> None:
         assert not any("wp683-daemon" in n for n in thread_guard.leaked_threads())
     finally:
         release.set()
-        thread.join()
+        thread.join(timeout=60)
+        assert not thread.is_alive(), thread.name
 
 
 def test_a_running_sync_agent_loop_thread_is_named_by_the_guard() -> None:

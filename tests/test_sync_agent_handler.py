@@ -24,6 +24,7 @@ def reset_singletons() -> Generator[None, None, None]:
         if not sync_instance._loop.is_closed():
             sync_instance._loop.call_soon_threadsafe(sync_instance._loop.stop)
             sync_instance._thread.join(timeout=2)
+            assert not sync_instance._thread.is_alive(), sync_instance._thread.name
             sync_instance._loop.close()
 
 
@@ -208,4 +209,5 @@ def test_sync_handler_stop_thread_already_dead(
     inner.transport.close.assert_awaited_once()
     # stop() released the singleton, so the fixture no longer reaches this loop
     sync_handler._thread.join(timeout=2)
+    assert not sync_handler._thread.is_alive(), sync_handler._thread.name
     sync_handler._loop.close()

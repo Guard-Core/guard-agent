@@ -52,6 +52,7 @@ def stub() -> Generator[tuple[Stub, int], None, None]:
     server.shutdown()
     server.server_close()
     thread.join(timeout=2)
+    assert not thread.is_alive(), thread.name
 
 
 @pytest.fixture

@@ -63,6 +63,7 @@ def test_a_loop_whose_thread_did_not_stop_is_left_open(
 
     assert not handler._loop.is_closed()
     real_thread.join(timeout=5)
+    assert not real_thread.is_alive(), real_thread.name
     handler._loop.close()
 
 

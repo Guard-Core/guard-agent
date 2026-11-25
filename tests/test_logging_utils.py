@@ -31,6 +31,7 @@ def reset_singletons_and_logger() -> Generator[None, None, None]:
         if not sync_instance._loop.is_closed():
             sync_instance._loop.call_soon_threadsafe(sync_instance._loop.stop)
             sync_instance._thread.join(timeout=2)
+            assert not sync_instance._thread.is_alive(), sync_instance._thread.name
             sync_instance._loop.close()
     for handler in logger.handlers[:]:
         handler.close()

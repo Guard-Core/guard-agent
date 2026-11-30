@@ -72,7 +72,7 @@ Keep `buffer_size` small. The SaaS ingestion endpoint caps request bodies at 256
 
 ## Redis Persistence
 
-When `initialize_redis(redis_handler)` is called, every buffered item is also written to Redis under this buffer instance's own namespace (`agent_events:<instance_id>`) with `ttl=3600` seconds. On a successful flush, the corresponding Redis keys are deleted. On a transient failure the items are requeued in memory and the Redis keys are retained, and `recover_orphaned_instance(instance_id)` adopts the items of a dead instance on request (a worker never loads another instance's items on its own). See [the Redis reference](references/redis.md).
+When `initialize_redis(redis_handler)` is called, every buffered item is also written to Redis under this buffer instance's own namespace (`agent_events:<instance_id>`) with `ttl=3600` seconds. On a successful flush, the corresponding Redis keys are deleted. On a transient failure the items are requeued in memory and the Redis keys are retained. The buffer keeps `agent_alive:<instance_id>` fresh from its own task (every 10 seconds, expiring after 30), and at start it adopts the persisted items of every other instance that has no liveness key, never those of a live one, so a restarted worker sends what a crashed one left, once. `recover_orphaned_instance(instance_id)` adopts a named instance on request. See [the Redis reference](references/redis.md).
 
 ## Transport: 413 and Permanent Rejections
 

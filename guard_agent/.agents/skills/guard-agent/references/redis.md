@@ -2,7 +2,7 @@
 
 ## Wiring
 
-`GuardAgentHandler.initialize_redis(redis_handler)` stores the handler and calls `EventBuffer.initialize_redis`, which only attaches the handler: it loads nothing. Each buffer persists under its own instance id (`EventBuffer.instance_id`, logged at start), so a worker never loads what another worker still holds. The handler accepts any object implementing `RedisHandlerProtocol` (guard-core's `redis_handler` is the canonical implementation).
+`GuardAgentHandler.initialize_redis(redis_handler)` stores the handler and calls `EventBuffer.initialize_redis`, which writes this buffer's liveness key, attaches the handler, starts the liveness task and adopts the items of dead instances (see Liveness and Recovery). Each buffer persists under its own instance id (`EventBuffer.instance_id`, logged at start), so a worker never loads what a live worker still holds. The handler accepts any object implementing `RedisHandlerProtocol` (guard-core's `redis_handler` is the canonical implementation).
 
 ## Write Path
 
@@ -15,14 +15,18 @@ On `add_event` / `add_metric`, after appending to the in-memory deque, the buffe
 
 A persist failure increments `redis_persist_failures` and logs a WARNING; the item still lives in the in-memory buffer (durability degraded, not lost).
 
-## Load Path (Explicit Recovery Only)
+## Liveness and Recovery
 
-The buffer never loads items another instance persisted. A dead instance's items stay in Redis under its own namespace until their 3600 s TTL expires, unless you recover them:
+Each buffer writes `agent_alive:<instance_id>` (value `1`, TTL 30 seconds) before it starts persisting and refreshes it every 10 seconds from a task of its own that does nothing else, so a flush or a send that runs for minutes never lets it lapse. `stop()` deletes it after the last flush and the persist drain, which is when what stayed unsent becomes adoptable.
 
-* `list_persisted_instances()` (on `EventBuffer`, `GuardAgentHandler` and `SyncGuardAgentHandler`) returns `{instance_id: {"events": n, "metrics": m}}` for every other instance on that Redis. It changes nothing. A live worker is listed too, so you decide which id is dead (the id is logged when each instance starts).
-* `recover_orphaned_instance(instance_id)` moves that instance's events and metrics into this buffer: each is written under this instance, deleted from the dead one, appended to the in-memory deque and tracked for confirmation. It returns the adopted `(events, metrics)`; this instance's own id adopts nothing.
+At start the buffer lists the other instances' persisted keys and adopts the items of every instance that has no liveness key, with no call from you; a live instance's items are never touched. One more pass runs 40 seconds after start, for an instance that died just before. Adoption is a claim: the item is written under this instance, then its source key is deleted, and only the instance whose delete removed the key keeps the item. On a delete that returns 0, returns None or raises, the source is read again: still there, the copy is dropped and the item skipped; gone after a 0, another instance adopted it, the copy is dropped; gone after None or an exception, the delete may have run, the item is kept. An item whose key this instance already holds is never appended twice: its source is deleted and skipped.
 
-Listing goes through the handler's `keys()`, limited to one instance's namespace; guard-core's handler implements `keys()` with SCAN, and the agent never issues KEYS itself. Keys written by agent v3.2.4 and earlier (`agent_events:<key>`, no instance id) are not recovered; they expire after one hour.
+An owner whose own key is gone (its loop was blocked past the TTL, or Redis was lost) writes it back on its next heartbeat and re-claims every item it holds with the same delete: removed means the item is still its own and it is persisted again; nothing removed means another instance adopted it, and it is dropped from memory. A flush that starts while a lapse is detected waits for that re-claim.
+
+* `list_persisted_instances()` (on `EventBuffer`, `GuardAgentHandler` and `SyncGuardAgentHandler`) returns `{instance_id: {"events": n, "metrics": m}}` for every other instance on that Redis, live ones included. It changes nothing.
+* `recover_orphaned_instance(instance_id)` adopts that instance's events and metrics the same way, whether or not its key is alive: each is written under this instance, claimed, appended to the in-memory deque and tracked for confirmation. It returns the adopted `(events, metrics)`; this instance's own id adopts nothing.
+
+Listing goes through the handler's `keys()`, limited to one namespace; guard-core's handler implements `keys()` with SCAN, and the agent never issues KEYS itself. Keys written by agent v3.2.4 and earlier (`agent_events:<key>`, no instance id) are not adopted, because a v3.2.4 worker still running in a rolling upgrade holds them; they expire after one hour.
 
 ## Delete Path (Success Only)
 

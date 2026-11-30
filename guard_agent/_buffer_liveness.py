@@ -210,7 +210,12 @@ class BufferLivenessMixin(BufferRedisMixin):
         """
         redis_handler = self._require_redis_handler()
         await self._write_liveness(redis_handler)
-        await self._delete_unconfirmed()
+        try:
+            await self._delete_unconfirmed()
+        except Exception as e:
+            # Redis answered the liveness write: one key that will not delete is
+            # no outage, and the re-claim must not wait for it.
+            self.logger.warning(f"Failed to delete a sent item's key: {e}")
         events, metrics = self._event_kind(), self._metric_kind()
         claimed_events = await self._claim_kind(events)
         claimed_metrics = await self._claim_kind(metrics)

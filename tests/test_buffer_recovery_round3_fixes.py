@@ -12,6 +12,7 @@ from guard_agent.buffer import EventBuffer
 from tests.test_buffer_recovery_round2 import RenamingRedis
 from tests.test_buffer_recovery_round3 import (
     DownableRedis,
+    _fake_clock,
     _take_events,
     _take_metrics,
 )
@@ -194,3 +195,27 @@ async def test_the_first_failed_persist_or_confirm_holds_the_persisted_metrics(
     after = await _take_metrics(owner)
     assert after is not None
     assert [m.value for m in after] == [0.0]
+
+
+async def test_one_failing_delete_of_a_sent_key_does_not_skip_the_re_claim(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _fake_clock(monkeypatch)
+    redis = DownableRedis()
+    owner = await _persisted_worker(redis, buffers, events=1, metrics=1, tag="p")
+    sent_key = redis.keys_of("agent_events:")[0].rsplit(":", 1)[-1]
+    redis.down = True
+    now[0] += 25.0
+    assert await _take_events(owner) is not None
+    redis.down = False
+
+    async def refuse_the_sent_key(namespace: str, key: str) -> None:
+        if key == sent_key:
+            raise ConnectionError("this key will not delete")
+
+    redis.before["delete"] = refuse_the_sent_key
+
+    metrics = await _take_metrics(owner)
+
+    assert metrics is not None
+    assert [m.value for m in metrics] == [0.0], "the re-claim was skipped"

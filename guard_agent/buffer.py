@@ -63,14 +63,10 @@ class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
         await self.start_liveness(redis_handler)
         await self._choose_adoption_path(redis_handler)
         self.logger.info(
-            f"Buffering to Redis as instance {self.instance_id}; the items "
-            f"another instance persisted are never loaded unless "
-            f"recover_orphaned_instance() is called for it"
-        )
-        self.logger.info(
-            f"Instance {self.instance_id} is alive while agent_alive:"
-            f"{self.instance_id} is refreshed; the items of instances with no "
-            f"liveness key are adopted now"
+            f"Buffering to Redis as instance {self.instance_id}, alive while "
+            f"agent_alive:{self.instance_id} is refreshed; the items of another "
+            f"instance are adopted at start only when it has no liveness key, or "
+            f"by recover_orphaned_instance() for a named one"
         )
         await self._adopt_dead_instances()
 

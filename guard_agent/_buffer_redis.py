@@ -59,6 +59,8 @@ class BufferRedisMixin:
     instance_id: str
     _rename_adoption: bool
     _unconfirmed: "deque[tuple[str, str]]"
+    _redis_down: bool
+    _lapsed: bool
 
     @property
     def _event_namespace(self) -> str:
@@ -68,6 +70,13 @@ class BufferRedisMixin:
     @property
     def _metric_namespace(self) -> str:
         return f"agent_metrics:{self.instance_id}"
+
+    def _note_redis_failure(self) -> None:
+        """A persist or a confirm failed: until a re-claim reaches Redis the buffer
+        holds persisted metrics and re-claims before it sends, instead of waiting
+        for the local deadline to notice."""
+        self._redis_down = True
+        self._lapsed = True
 
     def _require_redis_handler(self) -> RedisHandlerProtocol:
         if self.redis_handler is None:
@@ -113,6 +122,7 @@ class BufferRedisMixin:
             return key
         except Exception as e:
             self.redis_persist_failures += 1
+            self._note_redis_failure()
             self.logger.warning(f"Failed to persist event to Redis: {str(e)}")
             return None
 
@@ -137,6 +147,7 @@ class BufferRedisMixin:
             return key
         except Exception as e:
             self.redis_persist_failures += 1
+            self._note_redis_failure()
             self.logger.warning(f"Failed to persist metric to Redis: {str(e)}")
             return None
 
@@ -574,6 +585,7 @@ class BufferRedisMixin:
                 await self.redis_handler.delete(self._event_namespace, key)
             except Exception as e:
                 self._unconfirmed.append((self._event_namespace, key))
+                self._note_redis_failure()
                 self.logger.warning(f"Failed to delete confirmed event key {key}: {e}")
 
     async def confirm_metric_redis_keys(self, keys: list[str]) -> None:
@@ -587,6 +599,7 @@ class BufferRedisMixin:
                 await self.redis_handler.delete(self._metric_namespace, key)
             except Exception as e:
                 self._unconfirmed.append((self._metric_namespace, key))
+                self._note_redis_failure()
                 self.logger.warning(f"Failed to delete confirmed metric key {key}: {e}")
 
     async def _delete_unconfirmed(self) -> None:

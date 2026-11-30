@@ -10,10 +10,17 @@ import pytest
 
 from guard_agent.buffer import EventBuffer
 from tests.test_buffer_recovery_round2 import RenamingRedis
+from tests.test_buffer_recovery_round3 import (
+    DownableRedis,
+    _take_events,
+    _take_metrics,
+)
 from tests.test_buffer_restart_recovery import (
     _deliver,
+    _event,
     _new,
     _noticed_the_lapse,
+    _persisted_worker,
     _reached,
     _stage_a_lapse,
 )
@@ -165,3 +172,25 @@ async def test_a_marker_write_that_answers_none_and_wrote_nothing_adopts_nothing
     assert len(adopter.event_buffer) == 0
     assert redis.renames() == []
     assert f"Skipping the adoption of instance {owner.instance_id}" in caplog.text
+
+
+@pytest.mark.parametrize("trigger", ["a failed persist", "a failed confirm"])
+async def test_the_first_failed_persist_or_confirm_holds_the_persisted_metrics(
+    buffers: list[EventBuffer], trigger: str
+) -> None:
+    redis = DownableRedis()
+    owner = await _persisted_worker(redis, buffers, events=1, metrics=1, tag="p")
+    redis.down = True
+    if trigger == "a failed persist":
+        await owner.add_event(_event("k0"))
+    else:
+        assert await _take_events(owner) is not None
+
+    during = await _take_metrics(owner)
+
+    assert during == [], "the persisted metric was sent right after a Redis failure"
+    assert len(owner.metric_buffer) == 1
+    redis.down = False
+    after = await _take_metrics(owner)
+    assert after is not None
+    assert [m.value for m in after] == [0.0]

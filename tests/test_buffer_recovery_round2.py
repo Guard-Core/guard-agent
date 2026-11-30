@@ -1,0 +1,352 @@
+"""Round 2 of restart recovery: the atomic move of an adopted item, the sweep as
+a task of its own, a failed first liveness write, the owner's local deadline and
+the key of an item that expired.
+
+Ordering is by events and gates in the stub; the real-Redis pins run on the
+throwaway server REDIS_URL names, under a prefix of their own.
+"""
+
+import asyncio
+import os
+import uuid
+from collections.abc import AsyncIterator
+from types import TracebackType
+from typing import Any, cast
+
+import pytest
+from guard_core.handlers.redis_handler import RedisManager
+from guard_core.models import SecurityConfig
+from redis.asyncio import Redis
+
+from guard_agent.buffer import EventBuffer
+from tests.test_buffer_restart_recovery import (
+    FakeRedis,
+    _crash,
+    _deliver,
+    _new,
+    _persisted_worker,
+)
+
+REDIS_URL = os.environ["REDIS_URL"]
+
+
+@pytest.fixture
+async def buffers() -> AsyncIterator[list[EventBuffer]]:
+    made: list[EventBuffer] = []
+    yield made
+    for buffer in made:
+        await buffer.stop_liveness()
+
+
+class StubClient:
+    """The raw client a handler hands out, over a FakeRedis (no key prefix)."""
+
+    def __init__(self, redis: "RenamingRedis") -> None:
+        self.redis = redis
+
+    async def rename(self, source: str, destination: str) -> object:
+        redis = self.redis
+        redis.log.append(f"rename {source}")
+        if redis.rename_failure is not None and redis.rename_failure.when == "before":
+            raise redis.rename_failure.error
+        if not redis._alive(source):
+            raise ConnectionError("ERR no such key")
+        redis.store[destination] = redis.store.pop(source)
+        if source in redis.expires:
+            redis.expires[destination] = redis.expires.pop(source)
+        if redis.rename_failure is not None:
+            raise redis.rename_failure.error
+        return redis.rename_answer
+
+    async def exists(self, *names: str) -> int:
+        self.redis.log.append(f"exists {names[0]}")
+        return sum(self.redis._alive(name) for name in names)
+
+
+class RenameFailure:
+    def __init__(self, error: Exception, when: str = "after") -> None:
+        self.error = error
+        self.when = when
+
+
+class StubScope:
+    def __init__(self, redis: "RenamingRedis") -> None:
+        self.redis = redis
+
+    async def __aenter__(self) -> StubClient:
+        return StubClient(self.redis)
+
+    async def __aexit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
+        return None
+
+
+class RenamingRedis(FakeRedis):
+    """A handler whose get_connection yields a client with RENAME and EXISTS."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rename_failure: RenameFailure | None = None
+        self.rename_answer: object = True
+
+    def get_connection(self) -> StubScope:
+        return StubScope(self)
+
+    def renames(self) -> list[str]:
+        return [line for line in self.log if line.startswith("rename ")]
+
+
+async def test_a_rename_that_ran_and_then_raised_keeps_the_item_once(
+    buffers: list[EventBuffer],
+) -> None:
+    redis = RenamingRedis()
+    await _persisted_worker(redis, buffers, events=2)
+    await _crash(redis)
+    redis.rename_failure = RenameFailure(ConnectionError("the reply was lost"))
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(redis.renames()) == 2
+    assert len(restarted.event_buffer) == 2
+    sent: list[str] = []
+    await _deliver(restarted, sent)
+    assert sorted(sent) == ["e0", "e1"]
+    assert redis.keys_of("agent_events:") == []
+
+
+async def test_a_rename_that_answers_nothing_is_decided_by_exists(
+    buffers: list[EventBuffer],
+) -> None:
+    redis = RenamingRedis()
+    await _persisted_worker(redis, buffers, events=2)
+    await _crash(redis)
+    redis.rename_answer = None
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(redis.renames()) == 2
+    assert len([line for line in redis.log if line.startswith("exists ")]) == 2
+    assert len(restarted.event_buffer) == 2
+
+
+async def test_a_rename_that_never_ran_leaves_the_item_for_a_later_recovery(
+    buffers: list[EventBuffer],
+) -> None:
+    redis = RenamingRedis()
+    await _persisted_worker(redis, buffers, events=2)
+    await _crash(redis)
+    redis.rename_failure = RenameFailure(ConnectionError("refused"), when="before")
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(redis.renames()) == 2
+    assert len(restarted.event_buffer) == 0
+    assert len(redis.keys_of("agent_events:")) == 2
+
+    redis.rename_failure = None
+    later = _new(buffers)
+    await later.initialize_redis(redis)
+    assert len(later.event_buffer) == 2
+
+
+async def test_a_cluster_that_refuses_the_rename_moves_to_the_delete_claim(
+    buffers: list[EventBuffer],
+) -> None:
+    redis = RenamingRedis()
+    await _persisted_worker(redis, buffers, events=3)
+    await _crash(redis)
+    redis.rename_failure = RenameFailure(
+        ConnectionError("CROSSSLOT Keys in request don't hash to the same slot"),
+        when="before",
+    )
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(redis.renames()) == 1
+    assert len(restarted.event_buffer) == 3
+    sent: list[str] = []
+    await _deliver(restarted, sent)
+    assert sorted(sent) == ["e0", "e1", "e2"]
+    assert redis.keys_of("agent_events:") == []
+
+
+async def test_a_backend_without_get_connection_adopts_by_the_delete_claim(
+    buffers: list[EventBuffer],
+) -> None:
+    redis = FakeRedis()
+    await _persisted_worker(redis, buffers, events=2)
+    await _crash(redis)
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(restarted.event_buffer) == 2
+    written = [
+        line
+        for line in redis.log
+        if line.startswith(f"set_key agent_events:{restarted.instance_id}")
+    ]
+    deleted = [line for line in redis.log if line.startswith("delete agent_events:")]
+    assert (len(written), len(deleted)) == (2, 2)
+
+
+async def test_an_async_get_connection_is_not_a_context_manager(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def never_called() -> object:
+        raise AssertionError("an async get_connection is never called")
+
+    redis = FakeRedis()
+    monkeypatch.setattr(redis, "get_connection", never_called, raising=False)
+    await _persisted_worker(redis, buffers, events=1)
+    await _crash(redis)
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(restarted.event_buffer) == 1
+
+
+async def test_a_get_connection_that_is_no_context_manager_adopts_by_the_delete_claim(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    redis = FakeRedis()
+    monkeypatch.setattr(redis, "get_connection", object, raising=False)
+    await _persisted_worker(redis, buffers, events=1)
+    await _crash(redis)
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    assert len(restarted.event_buffer) == 1
+
+
+class GatedClient:
+    """Holds each RENAME until two adopters have reached the same key."""
+
+    def __init__(self, client: Redis, gate: "Gate") -> None:
+        self.client = client
+        self.gate = gate
+
+    async def rename(self, source: str, destination: str) -> object:
+        await self.gate.both_arrive(source)
+        return await self.client.rename(source, destination)
+
+    async def exists(self, *names: str) -> int:
+        return int(await self.client.exists(*names))
+
+
+class Gate:
+    def __init__(self) -> None:
+        self.arrivals: dict[str, int] = {}
+        self.open: dict[str, asyncio.Event] = {}
+        self.renames = 0
+
+    async def both_arrive(self, source: str) -> None:
+        self.renames += 1
+        self.arrivals[source] = self.arrivals.get(source, 0) + 1
+        gate = self.open.setdefault(source, asyncio.Event())
+        if self.arrivals[source] == 2:
+            gate.set()
+        await gate.wait()
+
+
+class GatedScope:
+    def __init__(self, scope: Any, gate: Gate) -> None:
+        self.scope = scope
+        self.gate = gate
+
+    async def __aenter__(self) -> GatedClient:
+        return GatedClient(await self.scope.__aenter__(), self.gate)
+
+    async def __aexit__(self, *details: Any) -> None:
+        await self.scope.__aexit__(*details)
+
+
+class GatedManager:
+    """guard-core's RedisManager with an ordered RENAME."""
+
+    def __init__(self, manager: RedisManager, gate: Gate) -> None:
+        self.manager = manager
+        self.gate = gate
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.manager, name)
+
+    def get_connection(self) -> GatedScope:
+        return GatedScope(self.manager.get_connection(), self.gate)
+
+    async def keys(self, pattern: str) -> list[str]:
+        """Sorted: SCAN order can differ between two scans while Redis rehashes,
+        and the two adopters must reach the gate on the same key."""
+        return sorted(await self.manager.keys(pattern) or [])
+
+
+@pytest.fixture
+async def real_redis() -> AsyncIterator[tuple[RedisManager, str]]:
+    prefix = f"wpp9r2{uuid.uuid4().hex[:8]}:"
+    manager = RedisManager(
+        SecurityConfig(
+            enable_redis=True,
+            redis_url=REDIS_URL,
+            redis_prefix=prefix,
+            ban_on_hostile_signals=False,
+            rate_limit=100,
+            whitelist_access_only=False,
+        )
+    )
+    await manager.initialize()
+    yield manager, prefix
+    client = Redis.from_url(REDIS_URL, decode_responses=True)
+    for key in [k async for k in client.scan_iter(match=f"{prefix}*")]:
+        await client.delete(key)
+    await client.aclose()
+
+
+async def test_two_adopters_ordered_on_one_key_send_each_item_once_on_a_real_redis(
+    buffers: list[EventBuffer], real_redis: tuple[RedisManager, str]
+) -> None:
+    manager, _prefix = real_redis
+    dead = await _persisted_worker(cast(Any, manager), buffers, events=3)
+    await manager.delete("agent_alive", dead.instance_id)
+    gate = Gate()
+    gated = cast(Any, GatedManager(manager, gate))
+    first, second = _new(buffers), _new(buffers)
+
+    await asyncio.wait_for(
+        asyncio.gather(first.initialize_redis(gated), second.initialize_redis(gated)),
+        10,
+    )
+
+    assert gate.renames == 6
+    sent: list[str] = []
+    await _deliver(first, sent)
+    await _deliver(second, sent)
+    assert sorted(sent) == ["e0", "e1", "e2"]
+    assert await manager.keys("agent_events:*") == []
+
+
+async def test_an_adopted_event_keeps_the_idempotency_key_it_was_persisted_with(
+    buffers: list[EventBuffer], real_redis: tuple[RedisManager, str]
+) -> None:
+    """A regression pin: it is green before the round too, since the old copy
+    path kept the payload as well."""
+    manager, _prefix = real_redis
+    dead = await _persisted_worker(cast(Any, manager), buffers, events=3)
+    persisted = sorted(str(e.idempotency_key) for e in dead.event_buffer)
+    await manager.delete("agent_alive", dead.instance_id)
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(cast(Any, manager))
+
+    adopted = sorted(str(e.idempotency_key) for e in restarted.event_buffer)
+    assert adopted == persisted
+    assert len(adopted) == 3

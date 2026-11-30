@@ -1,15 +1,40 @@
 import asyncio
 import contextvars
+import inspect
 import logging
 import time
 import uuid
 from collections import deque
 from collections.abc import ValuesView
+from contextlib import AbstractAsyncContextManager
+from typing import Protocol, cast
 
 from guard_agent.exceptions import GuardAgentError
 from guard_agent.models import SecurityEvent, SecurityMetric
 from guard_agent.protocols import RedisHandlerProtocol
 from guard_agent.utils import safe_json_deserialize, safe_json_serialize
+
+_OURS = "ours"
+_PRESENT = "present"
+_GONE = "gone"
+
+
+class _RawClient(Protocol):
+    """The two commands of the raw client the RENAME adoption uses."""
+
+    async def rename(self, src: str, dst: str) -> object: ...
+
+    async def exists(self, *names: str) -> object: ...
+
+
+def _raw_client(
+    redis_handler: RedisHandlerProtocol,
+) -> AbstractAsyncContextManager[_RawClient]:
+    """The raw client of a handler whose get_connection is a context manager."""
+    return cast(
+        "AbstractAsyncContextManager[_RawClient]", redis_handler.get_connection()
+    )
+
 
 _PERSISTING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "guard_agent_redis_persisting", default=False
@@ -29,6 +54,7 @@ class BufferRedisMixin:
     _pending_event_persists: dict[int, bool]
     _pending_metric_persists: dict[int, bool]
     instance_id: str
+    _rename_adoption: bool
 
     @property
     def _event_namespace(self) -> str:
@@ -210,13 +236,14 @@ class BufferRedisMixin:
             )
         return adopted
 
-    async def _claim(self, namespace: str, short_key: str) -> bool:
+    async def _claim_outcome(self, namespace: str, short_key: str) -> str:
         """Win the right to hold the item at ``namespace:short_key``.
 
-        The delete is the claim: it returns 1 for exactly one caller. On 0, None
-        or an exception the key is read again: still there means the claim failed;
-        gone after a 0 means another instance won; gone after None or an
-        exception means this delete may have run, so the item is kept.
+        The delete is the claim: it returns 1 for exactly one caller (OURS). On
+        0, None or an exception the key is read again: still there is PRESENT
+        (not ours); gone after a 0 is GONE (another instance took it, or it
+        expired); gone after None or an exception is OURS, since this delete may
+        have run.
         """
         redis_handler = self._require_redis_handler()
         removed: int | None
@@ -226,33 +253,103 @@ class BufferRedisMixin:
             self.logger.warning(f"Failed to claim Redis key {short_key}: {e}")
             removed = None
         if removed:
-            return True
+            return _OURS
         if await redis_handler.get_key(namespace, short_key) is not None:
-            return False
-        return removed is None
+            return _PRESENT
+        return _OURS if removed is None else _GONE
 
-    async def _adopt_copy(
+    async def _choose_adoption_path(self, redis_handler: RedisHandlerProtocol) -> None:
+        """Adopt by one atomic RENAME when the handler yields a raw client that has
+        one, else by the delete claim; decided once, at initialize."""
+        get_connection = getattr(redis_handler, "get_connection", None)
+        self._rename_adoption = False
+        if get_connection is None or inspect.iscoroutinefunction(get_connection):
+            return
+        try:
+            async with get_connection() as client:
+                self._rename_adoption = callable(getattr(client, "rename", None))
+        except (TypeError, AttributeError) as e:
+            self.logger.debug(f"Adopting by delete claim, no raw client: {e}")
+        except Exception as e:
+            self.logger.warning(f"Adopting by delete claim, no raw client: {e}")
+
+    async def _adopt_by_rename(
+        self, key: str, source_namespace: str, own_namespace: str, short_key: str
+    ) -> bool | None:
+        """Move the source key to this instance with one RENAME; True when ours.
+
+        RENAME is atomic, so exactly one adopter finds the key; the others get
+        "no such key". It keeps the key's remaining TTL, so an item stays
+        recoverable for one hour from its first persist, whoever holds it. When
+        the RENAME raises or answers nothing usable, EXISTS on the destination
+        decides, as only this instance writes it. None: Redis Cluster refused the
+        two keys (CROSSSLOT), so the delete claim takes over for good.
+        """
+        redis_handler = self._require_redis_handler()
+        tail = f"{source_namespace}:{short_key}"
+        destination = f"{key[: len(key) - len(tail)]}{own_namespace}:{short_key}"
+        try:
+            async with _raw_client(redis_handler) as client:
+                if await client.rename(key, destination):
+                    return True
+        except Exception as e:
+            failure = str(e).lower()
+            if "no such key" in failure:
+                self.logger.debug(f"Lost the adoption race for Redis key {key}")
+                return False
+            if "crossslot" in failure:
+                self._rename_adoption = False
+                return None
+            self.logger.warning(f"Failed to rename Redis key {key}: {e}")
+        async with _raw_client(redis_handler) as client:
+            return bool(await client.exists(destination))
+
+    async def _adopt_by_copy(
         self,
         source_namespace: str,
         own_namespace: str,
         short_key: str,
         data: str,
-        tracked: ValuesView[str],
     ) -> bool:
-        """Write ``data`` under this instance, then claim the source; True when ours.
+        """Write ``data`` under this instance, then claim the source by deleting it.
 
-        An item this instance already holds (a crash left both the copy and the
-        source) is never held twice: the source is deleted and skipped.
+        The delete claim cannot close two things for a custom backend or a
+        Redis Cluster: two processes splitting one item's copy and source at
+        once, and a delete whose answer was lost while another adopter's ran.
         """
         redis_handler = self._require_redis_handler()
-        if short_key in tracked:
-            await redis_handler.delete(source_namespace, short_key)
-            return False
         await redis_handler.set_key(own_namespace, short_key, data, ttl=3600)
-        if await self._claim(source_namespace, short_key):
+        if await self._claim_outcome(source_namespace, short_key) == _OURS:
             return True
         await redis_handler.delete(own_namespace, short_key)
         return False
+
+    async def _move_item(
+        self,
+        key: str,
+        source_namespace: str,
+        own_namespace: str,
+        data: str,
+        tracked: ValuesView[str],
+    ) -> bool:
+        """Make the item at ``key`` this instance's; True when it is ours now.
+
+        An item this instance already holds (an older copy and its source) is
+        never held twice: the source is deleted and skipped.
+        """
+        short_key = key.split(":")[-1]
+        if short_key in tracked:
+            await self._require_redis_handler().delete(source_namespace, short_key)
+            return False
+        if self._rename_adoption:
+            renamed = await self._adopt_by_rename(
+                key, source_namespace, own_namespace, short_key
+            )
+            if renamed is not None:
+                return renamed
+        return await self._adopt_by_copy(
+            source_namespace, own_namespace, short_key, data
+        )
 
     async def _adopt_events_from_instance(self, instance_id: str) -> int:
         redis_handler = self._require_redis_handler()
@@ -283,10 +380,10 @@ class BufferRedisMixin:
                 return 0
             event = SecurityEvent.model_validate(event_dict)
             async with self._get_recovery_lock():
-                if not await self._adopt_copy(
+                if not await self._move_item(
+                    key,
                     source_namespace,
                     self._event_namespace,
-                    short_key,
                     event_data,
                     self._event_redis_keys.values(),
                 ):
@@ -328,10 +425,10 @@ class BufferRedisMixin:
                 return 0
             metric = SecurityMetric.model_validate(metric_dict)
             async with self._get_recovery_lock():
-                if not await self._adopt_copy(
+                if not await self._move_item(
+                    key,
                     source_namespace,
                     self._metric_namespace,
-                    short_key,
                     metric_data,
                     self._metric_redis_keys.values(),
                 ):

@@ -30,6 +30,7 @@ class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
         self.instance_id = uuid.uuid4().hex[:16]
         self._liveness_task: asyncio.Task[None] | None = None
         self._lapsed = False
+        self._rename_adoption = False
         self._recovery_lock: asyncio.Lock | None = None
 
         self._flush_task: asyncio.Task[None] | None = None
@@ -58,6 +59,7 @@ class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
 
     async def initialize_redis(self, redis_handler: RedisHandlerProtocol) -> None:
         await self.start_liveness(redis_handler)
+        await self._choose_adoption_path(redis_handler)
         self.logger.info(
             f"Buffering to Redis as instance {self.instance_id}; the items "
             f"another instance persisted are never loaded unless "

@@ -4,7 +4,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from guard_agent._buffer_redis import BufferRedisMixin
+from guard_agent._buffer_redis import _OURS, BufferRedisMixin
 from guard_agent.protocols import RedisHandlerProtocol
 
 T = TypeVar("T")
@@ -149,7 +149,7 @@ class BufferLivenessMixin(BufferRedisMixin):
         lost: set[int] = set()
         fresh: dict[int, str] = {}
         for item, key in held:
-            if not await self._claim(namespace, key):
+            if await self._claim_outcome(namespace, key) != _OURS:
                 lost.add(id(item))
             elif (fresh_key := await persist(item)) is not None:
                 fresh[id(item)] = fresh_key

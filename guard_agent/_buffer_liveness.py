@@ -5,7 +5,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from guard_agent._buffer_redis import _OURS, BufferRedisMixin
+from guard_agent._buffer_redis import _GONE, _OURS, BufferRedisMixin
 from guard_agent.exceptions import GuardAgentError
 from guard_agent.protocols import RedisHandlerProtocol
 
@@ -24,7 +24,9 @@ class BufferLivenessMixin(BufferRedisMixin):
     """
 
     _LIVENESS_PERIOD_SECONDS = 10.0
+    _ITEM_TTL_SECONDS = 3600
     _clock = staticmethod(time.monotonic)
+    _wall_clock = staticmethod(time.time)
     _liveness_task: asyncio.Task[None] | None
     _sweep_task: asyncio.Task[None] | None
     _liveness_ok_at: float | None
@@ -135,8 +137,8 @@ class BufferLivenessMixin(BufferRedisMixin):
         The key is rewritten first, so the fresh copies are protected. Each held
         item's own key is then claimed with a delete: removed means still ours
         (persist it again), nothing removed means another instance adopted it
-        (drop it here, that instance sends it). The flush path takes no lock while
-        the key is held.
+        (drop it here, that instance sends it), unless the key could have
+        expired. The flush path takes no lock while the key is held.
         """
         if not self._needs_reclaim():
             return
@@ -165,6 +167,31 @@ class BufferLivenessMixin(BufferRedisMixin):
             )
             self._lapsed = False
 
+    def _may_have_expired(self, short_key: str) -> bool:
+        """Whether an item persisted this long ago could have lost its key to the
+        TTL during a lapse (its key is ``event_<time_ns>_<id>``)."""
+        parts = short_key.split("_")
+        old = self._ITEM_TTL_SECONDS - self._liveness_ttl_seconds
+        return (
+            len(parts) == 3
+            and parts[1].isdigit()
+            and self._wall_clock() - int(parts[1]) / 1e9 >= old
+        )
+
+    async def _still_ours(
+        self, namespace: str, key: str, scanned: dict[str, set[str]]
+    ) -> bool:
+        """Claim ``key`` of this instance; an old item whose key is gone is ours
+        unless another instance holds the same short key (it adopted it)."""
+        outcome = await self._claim_outcome(namespace, key)
+        if outcome != _GONE or not self._may_have_expired(key):
+            return outcome == _OURS
+        kind = namespace.rsplit(":", 1)[0]
+        if kind not in scanned:
+            listed = await self._require_redis_handler().keys(f"{kind}:*") or []
+            scanned[kind] = {found.rsplit(":", 1)[-1] for found in listed}
+        return key not in scanned[kind]
+
     async def _reclaim_held(
         self,
         condition: asyncio.Condition,
@@ -179,8 +206,9 @@ class BufferLivenessMixin(BufferRedisMixin):
             held = [(item, keys[id(item)]) for item in buffer if id(item) in keys]
         lost: set[int] = set()
         fresh: dict[int, str] = {}
+        scanned: dict[str, set[str]] = {}
         for item, key in held:
-            if await self._claim_outcome(namespace, key) != _OURS:
+            if not await self._still_ours(namespace, key, scanned):
                 lost.add(id(item))
             elif (fresh_key := await persist(item)) is not None:
                 fresh[id(item)] = fresh_key

@@ -8,6 +8,7 @@ throwaway server REDIS_URL names, under a prefix of their own.
 
 import asyncio
 import os
+import time
 import uuid
 from collections.abc import AsyncIterator
 from types import TracebackType
@@ -30,8 +31,10 @@ from tests.test_buffer_restart_recovery import (
     _fast_heartbeat,
     _in_a_liveness_task,
     _new,
+    _noticed_the_lapse,
     _persisted_worker,
     _reached,
+    _stage_a_lapse,
 )
 from tests.test_transport_poison_event import _Host
 
@@ -538,3 +541,97 @@ async def test_a_flush_past_the_deadline_reclaims_before_it_sends(
         [line for line in redis.log if line.startswith("set_key agent_alive")][-1]
     )
     assert host.events_sent == 2
+
+
+async def test_an_expired_own_key_with_no_holder_is_kept_and_sent_once(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wall = [time.time()]
+    monkeypatch.setattr(
+        EventBuffer, "_wall_clock", staticmethod(lambda: wall[0]), raising=False
+    )
+    redis = FakeRedis()
+    owner, release_heartbeat = await _stage_a_lapse(redis, buffers, monkeypatch)
+    wall[0] += 3600.0
+    redis.now += 3601.0
+    persisted = 0
+    all_persisted = asyncio.Event()
+
+    async def count_the_persists(namespace: str, key: str) -> None:
+        nonlocal persisted
+        if namespace == f"agent_events:{owner.instance_id}":
+            persisted += 1
+            if persisted == 3:
+                all_persisted.set()
+
+    redis.before["set_key"] = count_the_persists
+    release_heartbeat.set()
+
+    assert await _reached(all_persisted), "the expired items were not kept"
+    sent: list[str] = []
+    await _deliver(owner, sent)
+    assert sorted(sent) == ["e0", "e1", "e2"]
+    assert redis.keys_of("agent_events:") == []
+
+
+async def test_an_old_item_whose_key_another_instance_holds_is_dropped(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wall = [time.time()]
+    monkeypatch.setattr(
+        EventBuffer, "_wall_clock", staticmethod(lambda: wall[0]), raising=False
+    )
+    redis = FakeRedis()
+    owner, release_heartbeat = await _stage_a_lapse(redis, buffers, monkeypatch)
+    wall[0] += 3600.0
+    adopter = _new(buffers)
+    await adopter.initialize_redis(redis)
+    assert len(adopter.event_buffer) == 3
+    noticed = await _noticed_the_lapse(redis)
+
+    release_heartbeat.set()
+    assert await _reached(noticed)
+    sent: list[str] = []
+    await _deliver(owner, sent)
+    await _deliver(adopter, sent)
+
+    assert sorted(sent) == ["e0", "e1", "e2"]
+    listings = [line for line in redis.log if line.startswith("keys agent_events:*")]
+    assert len(listings) == 3
+
+
+async def test_a_key_that_is_not_a_persist_time_is_never_treated_as_expired(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    redis = FakeRedis()
+    await _persisted_worker(redis, buffers, events=1)
+    await _crash(redis)
+    source = redis.keys_of("agent_events:")[0]
+    redis.store["agent_events:" + source.split(":")[1] + ":odd"] = redis.store.pop(
+        source
+    )
+    _fast_heartbeat(monkeypatch)
+    release_heartbeat = asyncio.Event()
+
+    async def park_the_heartbeat(namespace: str, key: str) -> None:
+        if namespace == "agent_alive" and _in_a_liveness_task():
+            await release_heartbeat.wait()
+
+    redis.before["get_key"] = park_the_heartbeat
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+    assert len(restarted.event_buffer) == 1
+    await redis.delete("agent_alive", restarted.instance_id)
+    for key in redis.keys_of(f"agent_events:{restarted.instance_id}:"):
+        redis.store.pop(key)
+    noticed = await _noticed_the_lapse(redis)
+    before = len([x for x in redis.log if x.startswith("keys agent_events:*")])
+
+    release_heartbeat.set()
+    assert await _reached(noticed)
+    sent: list[str] = []
+    await _deliver(restarted, sent)
+
+    assert sent == []
+    after = len([x for x in redis.log if x.startswith("keys agent_events:*")])
+    assert after == before

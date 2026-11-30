@@ -252,6 +252,7 @@ class BufferRedisMixin:
         be dead) read its liveness key again before the first move: an owner that
         came back in between keeps its items and the marker is deleted."""
         redis_handler = self._require_redis_handler()
+        previous = await redis_handler.get_key(ADOPTED_NAMESPACE, instance_id)
         written = await redis_handler.set_key(
             ADOPTED_NAMESPACE,
             instance_id,
@@ -270,12 +271,28 @@ class BufferRedisMixin:
             await redis_handler.get_key(_ALIVE_NAMESPACE, instance_id) is not None
         )
         if revived or not (event_keys or metric_keys):
-            await redis_handler.delete(ADOPTED_NAMESPACE, instance_id)
+            await self._abandon_marker(instance_id, previous)
             return 0, 0
         return (
             await self._adopt_events_from_instance(instance_id, event_keys),
             await self._adopt_metrics_from_instance(instance_id, metric_keys),
         )
+
+    async def _abandon_marker(self, instance_id: str, previous: str | None) -> None:
+        """Take back this instance's own marker after it moved nothing. A marker
+        that holds another adopter's id is that adopter's, who may have moved the
+        keys; when this instance overwrote one, it puts that one back."""
+        redis_handler = self._require_redis_handler()
+        if await redis_handler.get_key(ADOPTED_NAMESPACE, instance_id) != (
+            self.instance_id
+        ):
+            return
+        if previous is None:
+            await redis_handler.delete(ADOPTED_NAMESPACE, instance_id)
+        else:
+            await redis_handler.set_key(
+                ADOPTED_NAMESPACE, instance_id, previous, ttl=_MARKER_TTL_SECONDS
+            )
 
     async def _claim_outcome(self, namespace: str, short_key: str) -> str:
         """Win the right to hold the item at ``namespace:short_key``.

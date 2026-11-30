@@ -116,7 +116,10 @@ def test_sync_redis_loads_persists_tracks_and_deletes(
 
     sent = transport.send_events.await_args.args[0]
     assert len(sent) == 2
-    assert list(redis.store) == [f"agent_alive:{buffer.instance_id}"]
+    assert sorted(redis.store) == [
+        "agent_adopted:deadinstance",
+        f"agent_alive:{buffer.instance_id}",
+    ]
     assert buffer._event_redis_keys == {}
 
 

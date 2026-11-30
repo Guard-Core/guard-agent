@@ -1033,7 +1033,13 @@ class TestBufferLoadFromRedis:
         caplog: LogCaptureFixture,
     ) -> None:
         mock_redis_handler.keys.return_value = ["agent_events:event_123"]
-        mock_redis_handler.get_key.side_effect = Exception("Get Key Error")
+
+        async def fail_reading_an_item(namespace: str, key: str) -> str | None:
+            if namespace.startswith("agent_events:"):
+                raise Exception("Get Key Error")
+            return None
+
+        mock_redis_handler.get_key.side_effect = fail_reading_an_item
         await buffer.initialize_redis(mock_redis_handler)
         await buffer.recover_orphaned_instance("dead")
         assert (

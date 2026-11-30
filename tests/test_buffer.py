@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
@@ -967,6 +968,7 @@ class TestBufferLoadFromRedis:
         event_key = "event_123"
         metric_key = "metric_456"
         unknown_key = "unknown_key"
+        caplog.set_level(logging.DEBUG, logger="guard_agent")
         await buffer.initialize_redis(mock_redis_handler)
         mock_redis_handler.delete.return_value = 1
         mock_redis_handler.keys.side_effect = [
@@ -1000,6 +1002,8 @@ class TestBufferLoadFromRedis:
         message = "Failed to load event from Redis key"
         details = "No data found for key"
         assert f"{message} agent_events:{unknown_key}: {details}" in caplog.text
+        lost_race = [r for r in caplog.records if details in r.getMessage()]
+        assert [r.levelname for r in lost_race] == ["DEBUG"]
 
     @pytest.mark.asyncio
     async def test_load_from_redis_no_handler(self, buffer: EventBuffer) -> None:
@@ -1072,6 +1076,7 @@ class TestBufferLoadFromRedis:
         mock_redis_handler.get_key.return_value = (
             None  # Simulate get_key returning None for an unknown key
         )
+        caplog.set_level(logging.DEBUG, logger="guard_agent")
 
         await buffer.initialize_redis(mock_redis_handler)
         await buffer.recover_orphaned_instance("dead")
@@ -1082,6 +1087,8 @@ class TestBufferLoadFromRedis:
         message = "Failed to load event from Redis key"
         details = "No data found for key"
         assert f"{message} agent_events:unknown_key: {details}" in caplog.text
+        lost_race = [r for r in caplog.records if details in r.getMessage()]
+        assert {r.levelname for r in lost_race} == {"DEBUG"}
 
     @pytest.mark.asyncio
     async def test_initialize_redis_load_does_not_race_add_event(self) -> None:

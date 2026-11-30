@@ -371,7 +371,7 @@ class BufferRedisMixin:
             short_key = key.split(":")[-1]
             event_data = await redis_handler.get_key(source_namespace, short_key)
             if not event_data:
-                self.logger.warning(
+                self.logger.debug(
                     f"Failed to load event from Redis key {key}: No data found for key"
                 )
                 return 0
@@ -416,7 +416,7 @@ class BufferRedisMixin:
             short_key = key.split(":")[-1]
             metric_data = await redis_handler.get_key(source_namespace, short_key)
             if not metric_data:
-                self.logger.warning(
+                self.logger.debug(
                     f"Failed to load metric from Redis key {key}: No data found for key"
                 )
                 return 0

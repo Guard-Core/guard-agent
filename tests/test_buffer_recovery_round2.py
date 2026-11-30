@@ -7,6 +7,7 @@ throwaway server REDIS_URL names, under a prefix of their own.
 """
 
 import asyncio
+import logging
 import os
 import time
 import uuid
@@ -635,3 +636,30 @@ async def test_a_key_that_is_not_a_persist_time_is_never_treated_as_expired(
     assert sent == []
     after = len([x for x in redis.log if x.startswith("keys agent_events:*")])
     assert after == before
+
+
+class StealsAfterTheRead(RenamingRedis):
+    """Another adopter takes the source key right after this one read it."""
+
+    async def get_key(self, namespace: str, key: str) -> str | None:
+        value = await super().get_key(namespace, key)
+        if namespace.startswith(("agent_events:", "agent_metrics:")):
+            self.store.pop(f"{namespace}:{key}", None)
+        return value
+
+
+async def test_a_lost_adoption_race_on_the_rename_path_logs_at_debug(
+    buffers: list[EventBuffer], caplog: pytest.LogCaptureFixture
+) -> None:
+    redis = StealsAfterTheRead()
+    await _persisted_worker(redis, buffers, events=2)
+    await _crash(redis)
+    caplog.set_level(logging.DEBUG, logger="guard_agent")
+
+    restarted = _new(buffers)
+    await restarted.initialize_redis(redis)
+
+    lost = [r for r in caplog.records if "Lost the adoption race" in r.getMessage()]
+    assert [r.levelname for r in lost] == ["DEBUG", "DEBUG"]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert len(restarted.event_buffer) == 0

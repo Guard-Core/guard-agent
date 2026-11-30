@@ -208,7 +208,7 @@ async def test_a_lapse_re_claim_drops_exactly_the_adopted_items_and_clears_the_m
 class RefusesTheMarker(RenamingRedis):
     async def set_key(
         self, namespace: str, key: str, value: str, ttl: int | None = None
-    ) -> bool:
+    ) -> bool | None:
         if namespace == "agent_adopted":
             return False
         return await super().set_key(namespace, key, value, ttl)

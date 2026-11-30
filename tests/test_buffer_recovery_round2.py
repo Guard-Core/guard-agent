@@ -400,7 +400,7 @@ class RefusesTheFirstWrite(FakeRedis):
 
     async def set_key(
         self, namespace: str, key: str, value: str, ttl: int | None = None
-    ) -> bool:
+    ) -> bool | None:
         if namespace == "agent_alive" and not self.refused:
             self.refused = True
             return False

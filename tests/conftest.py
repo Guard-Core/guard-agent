@@ -55,6 +55,9 @@ _real_connect_ex = socket.socket.connect_ex
 _current_test: list[str] = ["<outside a test>"]
 
 
+_HOST_REDIS_PORT = 6379
+
+
 def _is_loopback(address: object) -> bool:
     if not isinstance(address, tuple):
         return True
@@ -73,6 +76,16 @@ def _refuse_outside_loopback(self: socket.socket, address: object) -> None:
             f"{address!r} from {_current_test[0]} on {threading.current_thread().name}"
         )
         raise OSError(f"tests may not connect outside loopback: {address!r}")
+    if (
+        isinstance(address, tuple)
+        and len(address) >= 2
+        and address[1] == _HOST_REDIS_PORT
+    ):
+        # The host Redis is nobody's test: the suite's Redis lives on 6538.
+        _NETWORK_VIOLATIONS.append(
+            f"{address!r} from {_current_test[0]} on {threading.current_thread().name}"
+        )
+        raise OSError(f"tests may not connect to the host Redis: {address!r}")
 
 
 def _guarded_connect(self: socket.socket, address: Any) -> None:

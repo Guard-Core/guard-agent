@@ -12,7 +12,7 @@ from guard_agent.models import AgentConfig
 
 API_KEY = "test-api-key-1234567890"
 PROJECT_ID = "test-project"
-REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6379"
+REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6538"
 
 settings.GUARD_SECURITY_CONFIG = SecurityConfig(
     enable_agent=True,

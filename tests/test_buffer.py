@@ -23,7 +23,11 @@ class FakeRedisHandler:
     @property
     def persisted(self) -> dict[str, str]:
         """The buffered items kept in Redis, without the liveness keys."""
-        return {k: v for k, v in self.store.items() if not k.startswith("agent_alive:")}
+        return {
+            k: v
+            for k, v in self.store.items()
+            if not k.startswith(("agent_alive:", "agent_adopted:"))
+        }
 
     async def get_key(self, namespace: str, key: str) -> str | None:
         return self.store.get(f"{namespace}:{key}")

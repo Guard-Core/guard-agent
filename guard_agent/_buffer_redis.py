@@ -14,6 +14,9 @@ from guard_agent.models import SecurityEvent, SecurityMetric
 from guard_agent.protocols import RedisHandlerProtocol
 from guard_agent.utils import safe_json_deserialize, safe_json_serialize
 
+_ALIVE_NAMESPACE = "agent_alive"
+ADOPTED_NAMESPACE = "agent_adopted"
+_MARKER_TTL_SECONDS = 3600
 _OURS = "ours"
 _PRESENT = "present"
 _GONE = "gone"
@@ -211,21 +214,26 @@ class BufferRedisMixin:
         """Adopt the persisted events and metrics of another buffer instance.
 
         The start of every buffer calls this for each instance with no liveness
-        key; call it yourself to adopt an instance you know is dead. Each item
+        key; call it yourself to adopt an instance you know is dead. Before it
+        moves anything it writes ``agent_adopted:<instance_id>`` with its own id,
+        so that instance's owner can tell an item another instance took from one
+        Redis lost. Each item
         is moved: written under this instance, then claimed by deleting it from
         the source, and only the instance whose delete removed it keeps it, so
         two adopters never both send an item. Returns the adopted
         ``(events, metrics)`` counts; this instance's own id adopts nothing.
         """
+        return await self._recover_instance(instance_id, require_dead=False)
+
+    async def _recover_instance(
+        self, instance_id: str, require_dead: bool
+    ) -> tuple[int, int]:
         if not self.redis_handler or instance_id == self.instance_id:
             return 0, 0
 
         adopted = (0, 0)
         try:
-            adopted = (
-                await self._adopt_events_from_instance(instance_id),
-                await self._adopt_metrics_from_instance(instance_id),
-            )
+            adopted = await self._move_instance(instance_id, require_dead)
         except Exception as e:
             self.logger.warning(f"Failed to load from Redis: {str(e)}")
         if any(adopted):
@@ -236,6 +244,38 @@ class BufferRedisMixin:
                 f"(instance {instance_id})"
             )
         return adopted
+
+    async def _move_instance(
+        self, instance_id: str, require_dead: bool
+    ) -> tuple[int, int]:
+        """Write the adoption marker, list the instance's keys, and (when it must
+        be dead) read its liveness key again before the first move: an owner that
+        came back in between keeps its items and the marker is deleted."""
+        redis_handler = self._require_redis_handler()
+        written = await redis_handler.set_key(
+            ADOPTED_NAMESPACE,
+            instance_id,
+            self.instance_id,
+            ttl=_MARKER_TTL_SECONDS,
+        )
+        if not written:
+            self.logger.warning(
+                f"Skipping the adoption of instance {instance_id}: its adoption "
+                f"marker could not be written"
+            )
+            return 0, 0
+        event_keys = await redis_handler.keys(f"agent_events:{instance_id}:*") or []
+        metric_keys = await redis_handler.keys(f"agent_metrics:{instance_id}:*") or []
+        revived = require_dead and (
+            await redis_handler.get_key(_ALIVE_NAMESPACE, instance_id) is not None
+        )
+        if revived or not (event_keys or metric_keys):
+            await redis_handler.delete(ADOPTED_NAMESPACE, instance_id)
+            return 0, 0
+        return (
+            await self._adopt_events_from_instance(instance_id, event_keys),
+            await self._adopt_metrics_from_instance(instance_id, metric_keys),
+        )
 
     async def _claim_outcome(self, namespace: str, short_key: str) -> str:
         """Win the right to hold the item at ``namespace:short_key``.
@@ -352,11 +392,13 @@ class BufferRedisMixin:
             source_namespace, own_namespace, short_key, data
         )
 
-    async def _adopt_events_from_instance(self, instance_id: str) -> int:
-        redis_handler = self._require_redis_handler()
+    async def _adopt_events_from_instance(
+        self, instance_id: str, keys: list[str]
+    ) -> int:
+        self._require_redis_handler()
         source = f"agent_events:{instance_id}"
         adopted = 0
-        for key in await redis_handler.keys(f"{source}:*") or []:
+        for key in keys:
             adopted += await self._load_one_event_from_redis(key, source)
         return adopted
 
@@ -402,11 +444,13 @@ class BufferRedisMixin:
             self.logger.warning(f"Failed to load event from Redis key {key}: {e}")
             return 0
 
-    async def _adopt_metrics_from_instance(self, instance_id: str) -> int:
-        redis_handler = self._require_redis_handler()
+    async def _adopt_metrics_from_instance(
+        self, instance_id: str, keys: list[str]
+    ) -> int:
+        self._require_redis_handler()
         source = f"agent_metrics:{instance_id}"
         adopted = 0
-        for key in await redis_handler.keys(f"{source}:*") or []:
+        for key in keys:
             adopted += await self._load_one_metric_from_redis(key, source)
         return adopted
 

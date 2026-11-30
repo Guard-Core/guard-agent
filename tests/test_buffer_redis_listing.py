@@ -201,6 +201,7 @@ async def test_the_engine_handler_the_buffer_gets_lists_with_scan(
 
     left = sorted([k async for k in conn.scan_iter(match=f"{PREFIX}*")])
     assert left == [
+        f"{PREFIX}agent_adopted:dead",
         f"{PREFIX}agent_events:live:event_9",
         f"{PREFIX}other:keep",
     ]

@@ -592,10 +592,11 @@ async def test_an_old_item_whose_key_another_instance_holds_is_dropped(
 
     assert sorted(sent) == ["e0", "e1", "e2"]
     listings = [line for line in redis.log if line.startswith("keys agent_events:*")]
-    assert len(listings) == 3
+    assert len(listings) == 2
+    assert redis.keys_of("agent_adopted:") == []
 
 
-async def test_a_key_that_is_not_a_persist_time_is_never_treated_as_expired(
+async def test_an_adopted_item_whose_key_redis_lost_is_kept_and_sent_once(
     buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     redis = FakeRedis()
@@ -620,16 +621,13 @@ async def test_a_key_that_is_not_a_persist_time_is_never_treated_as_expired(
     for key in redis.keys_of(f"agent_events:{restarted.instance_id}:"):
         redis.store.pop(key)
     noticed = await _noticed_the_lapse(redis)
-    before = len([x for x in redis.log if x.startswith("keys agent_events:*")])
 
     release_heartbeat.set()
     assert await _reached(noticed)
     sent: list[str] = []
     await _deliver(restarted, sent)
 
-    assert sent == []
-    after = len([x for x in redis.log if x.startswith("keys agent_events:*")])
-    assert after == before
+    assert sent == ["e0"]
 
 
 class StealsAfterTheRead(RenamingRedis):

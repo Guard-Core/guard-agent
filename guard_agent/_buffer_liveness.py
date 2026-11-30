@@ -3,15 +3,24 @@ import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
+from dataclasses import dataclass
+from typing import Generic, TypeVar
 
-from guard_agent._buffer_redis import _GONE, _OURS, BufferRedisMixin
+from guard_agent._buffer_redis import (
+    _GONE,
+    _OURS,
+    _PRESENT,
+    ADOPTED_NAMESPACE,
+    BufferRedisMixin,
+)
 from guard_agent.exceptions import GuardAgentError
+from guard_agent.models import SecurityEvent, SecurityMetric
 from guard_agent.protocols import RedisHandlerProtocol
 
 T = TypeVar("T")
 
 LIVENESS_NAMESPACE = "agent_alive"
+
 LIVENESS_PERIODS_PER_TTL = 3
 
 
@@ -24,9 +33,7 @@ class BufferLivenessMixin(BufferRedisMixin):
     """
 
     _LIVENESS_PERIOD_SECONDS = 10.0
-    _ITEM_TTL_SECONDS = 3600
     _clock = staticmethod(time.monotonic)
-    _wall_clock = staticmethod(time.time)
     _liveness_task: asyncio.Task[None] | None
     _sweep_task: asyncio.Task[None] | None
     _liveness_ok_at: float | None
@@ -129,7 +136,7 @@ class BufferLivenessMixin(BufferRedisMixin):
         try:
             for instance_id in await self.list_persisted_instances():
                 if await redis_handler.get_key(LIVENESS_NAMESPACE, instance_id) is None:
-                    await self.recover_orphaned_instance(instance_id)
+                    await self._recover_instance(instance_id, require_dead=True)
         except Exception as e:
             self.logger.warning(f"Failed to adopt the items of dead instances: {e}")
 
@@ -171,10 +178,8 @@ class BufferLivenessMixin(BufferRedisMixin):
             )
         self._redis_down = True
 
-    async def _reclaim_all(self) -> None:
-        await self._write_liveness(self._require_redis_handler())
-        await self._delete_unconfirmed()
-        await self._reclaim_held(
+    def _event_kind(self) -> "_Kind[SecurityEvent]":
+        return _Kind(
             self._get_event_condition(),
             self.event_buffer,
             self._event_redis_keys,
@@ -183,7 +188,9 @@ class BufferLivenessMixin(BufferRedisMixin):
             self._persist_event_to_redis,
             self.confirm_event_redis_keys,
         )
-        await self._reclaim_held(
+
+    def _metric_kind(self) -> "_Kind[SecurityMetric]":
+        return _Kind(
             self._get_metric_condition(),
             self.metric_buffer,
             self._metric_redis_keys,
@@ -193,57 +200,65 @@ class BufferLivenessMixin(BufferRedisMixin):
             self.confirm_metric_redis_keys,
         )
 
-    def _may_have_expired(self, short_key: str) -> bool:
-        """Whether an item persisted this long ago could have lost its key to the
-        TTL during a lapse (its key is ``event_<time_ns>_<id>``)."""
-        parts = short_key.split("_")
-        old = self._ITEM_TTL_SECONDS - self._liveness_ttl_seconds
-        return (
-            len(parts) == 3
-            and parts[1].isdigit()
-            and self._wall_clock() - int(parts[1]) / 1e9 >= old
-        )
+    async def _reclaim_all(self) -> None:
+        """Claim every held key, then read the adoption marker, then settle.
 
-    async def _still_ours(
-        self, namespace: str, key: str, scanned: dict[str, set[str]]
-    ) -> bool:
-        """Claim ``key`` of this instance; an old item whose key is gone is ours
-        unless another instance holds the same short key (it adopted it)."""
-        outcome = await self._claim_outcome(namespace, key)
-        if outcome != _GONE or not self._may_have_expired(key):
-            return outcome == _OURS
-        kind = namespace.rsplit(":", 1)[0]
-        if kind not in scanned:
-            listed = await self._require_redis_handler().keys(f"{kind}:*") or []
-            scanned[kind] = {found.rsplit(":", 1)[-1] for found in listed}
-        return key not in scanned[kind]
+        The marker is read only after the claims (a delete that finds nothing
+        before an adopter's marker could otherwise be read as lost), and it
+        decides what a key that is gone means: with the marker another instance
+        took the item, without it Redis lost the key and the item is still ours.
+        """
+        redis_handler = self._require_redis_handler()
+        await self._write_liveness(redis_handler)
+        await self._delete_unconfirmed()
+        events, metrics = self._event_kind(), self._metric_kind()
+        claimed_events = await self._claim_kind(events)
+        claimed_metrics = await self._claim_kind(metrics)
+        marker = await redis_handler.get_key(ADOPTED_NAMESPACE, self.instance_id)
+        await self._settle_kind(events, claimed_events, marker is not None)
+        await self._settle_kind(metrics, claimed_metrics, marker is not None)
+        if marker is not None:
+            await redis_handler.delete(ADOPTED_NAMESPACE, self.instance_id)
 
-    async def _reclaim_held(
-        self,
-        condition: asyncio.Condition,
-        buffer: "deque[T]",
-        keys: dict[int, str],
-        pending: dict[int, bool],
-        namespace: str,
-        persist: Callable[[T], Awaitable[str | None]],
-        confirm: Callable[[list[str]], Awaitable[None]],
-    ) -> None:
-        async with condition:
-            held = [(item, keys[id(item)]) for item in buffer if id(item) in keys]
-        lost: set[int] = set()
-        fresh: dict[int, str] = {}
-        scanned: dict[str, set[str]] = {}
+    async def _claim_kind(self, kind: "_Kind[T]") -> list[tuple[T, str]]:
+        """Claim each held item's own key; the items that were claimed lose their
+        key at once, so a failure before they are persisted again leaves them
+        keyless (sent from memory, never mistaken for an adopted item)."""
+        async with kind.condition:
+            held = [(i, kind.keys[id(i)]) for i in kind.buffer if id(i) in kind.keys]
+        claimed: list[tuple[T, str]] = []
         for item, key in held:
-            if not await self._still_ours(namespace, key, scanned):
-                lost.add(id(item))
-            elif (fresh_key := await persist(item)) is not None:
-                fresh[id(item)] = fresh_key
-        async with condition:
+            outcome = await self._claim_outcome(kind.namespace, key)
+            if outcome == _OURS:
+                kind.keys.pop(id(item), None)
+            claimed.append((item, outcome))
+        return claimed
+
+    async def _settle_kind(
+        self, kind: "_Kind[T]", claimed: list[tuple[T, str]], adopted: bool
+    ) -> None:
+        lost = {
+            id(item)
+            for item, outcome in claimed
+            if outcome == _PRESENT or (outcome == _GONE and adopted)
+        }
+        fresh: dict[int, str] = {}
+        for item, _ in claimed:
+            if id(item) not in lost:
+                fresh_key = await kind.persist(item)
+                if fresh_key is not None:
+                    fresh[id(item)] = fresh_key
+        async with kind.condition:
             self._settle_reclaim(
-                buffer, keys, pending, [i for i, _ in held], lost, fresh
+                kind.buffer,
+                kind.keys,
+                kind.pending,
+                [item for item, _ in claimed],
+                lost,
+                fresh,
             )
         # Items a flush took while the claims ran: their fresh copy is not needed.
-        await confirm(list(fresh.values()))
+        await kind.confirm(list(fresh.values()))
 
     @staticmethod
     def _settle_reclaim(
@@ -266,3 +281,16 @@ class BufferLivenessMixin(BufferRedisMixin):
                 pending.pop(id(item), None)
             elif id(item) in present and id(item) in fresh:
                 keys[id(item)] = fresh.pop(id(item))
+
+
+@dataclass(frozen=True)
+class _Kind(Generic[T]):
+    """What the re-claim needs of events, or of metrics."""
+
+    condition: asyncio.Condition
+    buffer: "deque[T]"
+    keys: dict[int, str]
+    pending: dict[int, bool]
+    namespace: str
+    persist: Callable[[T], Awaitable[str | None]]
+    confirm: Callable[[list[str]], Awaitable[None]]

@@ -17,8 +17,8 @@ def _config() -> AgentConfig:
 async def test_redis_loaders_raise_when_handler_missing() -> None:
     buffer = EventBuffer(_config())
     for call in (
-        buffer._adopt_events_from_instance("dead"),
-        buffer._adopt_metrics_from_instance("dead"),
+        buffer._adopt_events_from_instance("dead", []),
+        buffer._adopt_metrics_from_instance("dead", []),
         buffer._load_one_event_from_redis("agent_events:dead:a", "agent_events:dead"),
         buffer._load_one_metric_from_redis(
             "agent_metrics:dead:a", "agent_metrics:dead"

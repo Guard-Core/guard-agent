@@ -239,12 +239,12 @@ async def test_a_dropped_batch_leaves_nothing_persisted_in_redis(
     await agent.initialize_redis(redis)
     await _fill_events(agent)
     await agent.buffer.stop_auto_flush()
-    assert len(redis.store) == BATCH
+    assert len(redis.store) == BATCH + 1
 
     for _ in range(RETRY_ATTEMPTS + 1):
         await _flush(agent)
 
-    assert redis.store == {}
+    assert list(redis.store) == [f"agent_alive:{agent.buffer.instance_id}"]
 
 
 @pytest.mark.asyncio

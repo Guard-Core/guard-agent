@@ -115,6 +115,9 @@ class _BufferFromProtocol:
     ) -> list[str]:
         return []
 
+    async def stop_liveness(self) -> None:
+        self.calls.append("stop_liveness")
+
     async def get_buffer_size(self) -> int:
         return 0
 
@@ -184,7 +187,11 @@ async def test_an_agent_runs_on_a_transport_and_buffer_built_from_the_protocols(
     await agent.stop()
 
     assert vars(transport)["calls"] == ["initialize", "close"]
-    assert vars(buffer)["calls"] == ["start_auto_flush", "stop_auto_flush"]
+    assert vars(buffer)["calls"] == [
+        "start_auto_flush",
+        "stop_auto_flush",
+        "stop_liveness",
+    ]
     assert stats["transport_stats"] == {"circuit_breaker_state": "CLOSED"}
     assert stats["buffer_stats"] == {"events_buffered": 0, "last_flush_time": None}
 

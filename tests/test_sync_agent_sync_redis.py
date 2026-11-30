@@ -100,25 +100,23 @@ def test_sync_redis_loads_persists_tracks_and_deletes(
     handler.initialize_redis(redis)
 
     buffer = handler._inner.buffer
-    assert len(buffer.event_buffer) == 0
-    assert handler.list_persisted_instances() == {
-        "deadinstance": {"events": 1, "metrics": 0}
-    }
-    assert handler.recover_orphaned_instance("deadinstance") == (1, 0)
     assert len(buffer.event_buffer) == 1
+    assert handler.list_persisted_instances() == {}
+    assert handler.recover_orphaned_instance("deadinstance") == (0, 0)
     assert buffer.redis_persist_failures == 0
 
     handler.send_event(_event())
 
+    persisted_keys = [k for k in redis.store if k.startswith("agent_events:")]
     assert buffer.redis_persist_failures == 0
-    assert len(redis.store) == 2
+    assert len(persisted_keys) == 2
     assert len(buffer._event_redis_keys) == 2
 
     handler.flush_buffer()
 
     sent = transport.send_events.await_args.args[0]
     assert len(sent) == 2
-    assert redis.store == {}
+    assert list(redis.store) == [f"agent_alive:{buffer.instance_id}"]
     assert buffer._event_redis_keys == {}
 
 

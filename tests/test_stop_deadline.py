@@ -196,7 +196,7 @@ async def test_unsent_events_stay_in_redis_and_are_not_counted_lost(
         for _ in range(BATCH):
             await handler.send_event(_event())
         await handler.buffer.stop_auto_flush()
-        persisted = len(redis.store)
+        persisted = len([k for k in redis.store if k.startswith("agent_events:")])
         with caplog.at_level(logging.WARNING, logger="guard_agent"):
             await handler.stop()
 
@@ -205,7 +205,10 @@ async def test_unsent_events_stay_in_redis_and_are_not_counted_lost(
         assert "stay in Redis" in stop_warnings[0].getMessage()
         assert handler.events_failed == 0
         assert persisted > 0
-        assert len(redis.store) == persisted
+        assert (
+            len([k for k in redis.store if k.startswith("agent_events:")]) == persisted
+        )
+        assert not [k for k in redis.store if k.startswith("agent_alive:")]
 
 
 @pytest.mark.asyncio

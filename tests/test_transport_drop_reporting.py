@@ -80,18 +80,18 @@ async def test_a_poison_is_gone_from_redis_when_a_restart_follows_a_cancellation
     await host.buffer.initialize_redis(redis)
     await _fill(host, [_event("a"), _event("b")])
     await host.buffer.add_event(_event("c", extra={"k": _GoesBad(1)}))
-    assert len(redis.store) == 3
+    assert len(redis.persisted) == 3
     client.post = AsyncMock(side_effect=asyncio.CancelledError())
 
     with pytest.raises(asyncio.CancelledError):
         await host._flush_events()
 
-    assert len(redis.store) == 2
+    assert len(redis.persisted) == 2
     restarted = EventBuffer(host.config)
     await restarted.initialize_redis(redis)
     adopted = await restarted.recover_orphaned_instance(host.buffer.instance_id)
     assert adopted == (2, 0)
-    assert len(redis.store) == 2
+    assert len(redis.persisted) == 2
 
 
 async def test_an_encrypted_poison_key_is_gone_before_the_post_starts() -> None:
@@ -103,7 +103,7 @@ async def test_an_encrypted_poison_key_is_gone_before_the_post_starts() -> None:
     seen: list[int] = []
 
     async def post_then_die(*_args: Any, **_kwargs: Any) -> None:
-        seen.append(len(redis.store))
+        seen.append(len(redis.persisted))
         raise asyncio.CancelledError()
 
     client.post = post_then_die
@@ -141,7 +141,7 @@ async def test_a_second_cancellation_while_deleting_a_poison_key_still_deletes_i
         await redis.flush
     await asyncio.sleep(0.05)
 
-    assert len(redis.store) == 1
+    assert len(redis.persisted) == 1
 
 
 async def test_a_poison_in_one_413_half_is_counted_once_when_the_other_half_fails() -> (

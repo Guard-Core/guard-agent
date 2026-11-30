@@ -251,6 +251,11 @@ class BufferProtocol(Protocol):
         """
         ...
 
+    async def stop_liveness(self) -> None:
+        """Mark this instance gone once its last flush is done; ``agent.stop()``
+        awaits it after the last flush, so what stays unsent becomes adoptable."""
+        ...
+
     async def get_buffer_size(self) -> int:
         """Return the number of items currently buffered."""
         ...

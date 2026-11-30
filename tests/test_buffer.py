@@ -19,6 +19,11 @@ class FakeRedisHandler:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
 
+    @property
+    def persisted(self) -> dict[str, str]:
+        """The buffered items kept in Redis, without the liveness keys."""
+        return {k: v for k, v in self.store.items() if not k.startswith("agent_alive:")}
+
     async def get_key(self, namespace: str, key: str) -> str | None:
         return self.store.get(f"{namespace}:{key}")
 
@@ -610,8 +615,18 @@ class TestBufferRedisIntegration:
     ) -> None:
         await buffer.initialize_redis(mock_redis_handler)
         assert buffer.redis_handler is mock_redis_handler
-        mock_redis_handler.keys.assert_not_awaited()
+        mock_redis_handler.set_key.assert_awaited_once_with(
+            "agent_alive", buffer.instance_id, "1", ttl=30
+        )
+        assert [c.args for c in mock_redis_handler.keys.await_args_list] == [
+            ("agent_events:*",),
+            ("agent_metrics:*",),
+        ]
         mock_redis_handler.get_key.assert_not_awaited()
+        await buffer.stop_liveness()
+        mock_redis_handler.delete.assert_awaited_once_with(
+            "agent_alive", buffer.instance_id
+        )
 
     @pytest.mark.asyncio
     async def test_add_event_with_redis(
@@ -822,6 +837,7 @@ class TestBufferRedisPersistence:
         mock_redis_handler: AsyncMock,
     ) -> None:
         await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         await buffer._persist_event_to_redis(security_event)
         mock_redis_handler.set_key.assert_awaited_once()
         args, kwargs = mock_redis_handler.set_key.call_args
@@ -837,6 +853,7 @@ class TestBufferRedisPersistence:
         mock_redis_handler: AsyncMock,
     ) -> None:
         await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         await buffer._persist_metric_to_redis(security_metric)
         mock_redis_handler.set_key.assert_awaited_once()
         args, kwargs = mock_redis_handler.set_key.call_args
@@ -852,6 +869,7 @@ class TestBufferRedisPersistence:
     ) -> None:
         """Test Redis persistence for duck-typed metric without model_dump."""
         await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         duck_metric = type(
             "Metric", (), {"metric_type": "request_count", "value": 1.0}
         )()
@@ -866,6 +884,7 @@ class TestBufferRedisPersistence:
     ) -> None:
         """Test Redis persistence for duck-typed event without model_dump."""
         await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         duck_event = type(
             "Event", (), {"event_type": "ip_banned", "ip_address": "1.1.1.1"}
         )()
@@ -921,6 +940,7 @@ class TestBufferRedisMixinContract:
 
         mixin = BufferRedisMixin()
         for method_name in (
+            "_get_recovery_lock",
             "_get_event_condition",
             "_get_metric_condition",
             "_is_event_buffer_full",
@@ -947,6 +967,8 @@ class TestBufferLoadFromRedis:
         event_key = "event_123"
         metric_key = "metric_456"
         unknown_key = "unknown_key"
+        await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.delete.return_value = 1
         mock_redis_handler.keys.side_effect = [
             [f"agent_events:{event_key}", f"agent_events:{unknown_key}"],
             [f"agent_metrics:{metric_key}"],
@@ -966,7 +988,6 @@ class TestBufferLoadFromRedis:
 
         mock_redis_handler.get_key.side_effect = get_key_side_effect
 
-        await buffer.initialize_redis(mock_redis_handler)
         assert await buffer.recover_orphaned_instance("dead") == (1, 1)
 
         assert len(buffer.event_buffer) == 1
@@ -1294,12 +1315,12 @@ class TestBufferClearFromRedis:
     async def test_clear_redis_buffers(
         self, buffer: EventBuffer, mock_redis_handler: AsyncMock
     ) -> None:
+        await buffer.initialize_redis(mock_redis_handler)
         mock_redis_handler.keys.side_effect = [
             ["agent_events:event_1"],  # For _clear_redis_buffers events
             ["agent_metrics:metric_1"],  # For _clear_redis_buffers metrics
         ]
         mock_redis_handler.delete.return_value = None
-        await buffer.initialize_redis(mock_redis_handler)
         await buffer._clear_redis_buffers()
         mock_redis_handler.delete.assert_any_await(buffer._event_namespace, "event_1")
         mock_redis_handler.delete.assert_any_await(buffer._metric_namespace, "metric_1")
@@ -1540,6 +1561,7 @@ class TestBufferConfirmAndRequeue:
         mock_redis_handler: AsyncMock,
     ) -> None:
         await buffer.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         await buffer.add_event(security_event)
         await buffer.add_event(security_event)
 
@@ -1988,10 +2010,10 @@ class TestBufferMissingBranches:
     async def test_clear_metrics_from_redis_all_keys_cleared_without_break(
         self, buffer: EventBuffer, mock_redis_handler: AsyncMock
     ) -> None:
+        await buffer.initialize_redis(mock_redis_handler)
         mock_redis_handler.keys.side_effect = [
             ["agent_metrics:metric_1", "agent_metrics:metric_2"],
         ]
-        await buffer.initialize_redis(mock_redis_handler)
         await buffer._clear_metrics_from_redis(10)
         assert mock_redis_handler.delete.call_count == 2
 

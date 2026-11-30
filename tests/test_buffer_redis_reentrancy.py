@@ -91,9 +91,9 @@ async def test_redis_failure_reporting_through_agent_does_not_deadlock() -> None
     await asyncio.wait_for(buf.add_metric(_metric()), FAKE_TIMEOUT)
     await asyncio.wait_for(buf.add_event(_event()), FAKE_TIMEOUT)
     await _settle(buf)
-    assert redis.calls == 3
-    assert len(buf.event_buffer) == 5
-    assert len(buf.metric_buffer) == 4
+    assert redis.calls == 4
+    assert len(buf.event_buffer) == 6
+    assert len(buf.metric_buffer) == 5
     assert buf._event_redis_keys == {}
 
 

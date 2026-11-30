@@ -78,21 +78,28 @@ def _seeded_store() -> dict[str, str]:
     }
 
 
-async def test_a_recovery_lists_through_the_handler_keys_and_startup_lists_none() -> (
-    None
-):
-    redis = HandlerOnlyRedis(_seeded_store())
+async def test_startup_and_a_recovery_list_through_the_handler_keys() -> None:
+    store = _seeded_store()
+    store[f"{PREFIX}agent_alive:live"] = "1"
+    redis = HandlerOnlyRedis(store)
     buffer = _buffer()
 
     await buffer.initialize_redis(cast(Any, redis))
-    assert redis.key_patterns == []
-    assert len(buffer.event_buffer) == 0
 
-    assert await buffer.recover_orphaned_instance("dead") == (2, 1)
-
-    assert redis.key_patterns == ["agent_events:dead:*", "agent_metrics:dead:*"]
+    assert redis.key_patterns == [
+        "agent_events:*",
+        "agent_metrics:*",
+        "agent_events:dead:*",
+        "agent_metrics:dead:*",
+    ]
     assert len(buffer.event_buffer) == 2
     assert len(buffer.metric_buffer) == 1
+
+    assert await buffer.recover_orphaned_instance("live") == (1, 0)
+
+    assert redis.key_patterns[4:] == ["agent_events:live:*", "agent_metrics:live:*"]
+    assert len(buffer.event_buffer) == 3
+    await buffer.stop_liveness()
 
 
 async def test_every_cleanup_lists_only_this_instance_through_the_handler_keys() -> (

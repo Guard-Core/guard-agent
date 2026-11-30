@@ -4,13 +4,14 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 
+from guard_agent._buffer_liveness import BufferLivenessMixin
 from guard_agent._buffer_queue import BufferQueueMixin
 from guard_agent._json_types import JsonValue
 from guard_agent.models import AgentConfig, SecurityEvent, SecurityMetric
 from guard_agent.protocols import BufferProtocol, RedisHandlerProtocol
 
 
-class EventBuffer(BufferQueueMixin, BufferProtocol):
+class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
     _DROP_LOG_INTERVAL = 100
 
     def __init__(
@@ -27,6 +28,9 @@ class EventBuffer(BufferQueueMixin, BufferProtocol):
 
         self.redis_handler: RedisHandlerProtocol | None = None
         self.instance_id = uuid.uuid4().hex[:16]
+        self._liveness_task: asyncio.Task[None] | None = None
+        self._lapsed = False
+        self._recovery_lock: asyncio.Lock | None = None
 
         self._flush_task: asyncio.Task[None] | None = None
         self._flush_semaphore: asyncio.Semaphore | None = None
@@ -53,12 +57,18 @@ class EventBuffer(BufferQueueMixin, BufferProtocol):
         self.last_flush_time: float | None = None
 
     async def initialize_redis(self, redis_handler: RedisHandlerProtocol) -> None:
-        self.redis_handler = redis_handler
+        await self.start_liveness(redis_handler)
         self.logger.info(
             f"Buffering to Redis as instance {self.instance_id}; the items "
             f"another instance persisted are never loaded unless "
             f"recover_orphaned_instance() is called for it"
         )
+        self.logger.info(
+            f"Instance {self.instance_id} is alive while agent_alive:"
+            f"{self.instance_id} is refreshed; the items of instances with no "
+            f"liveness key are adopted now"
+        )
+        await self._adopt_dead_instances()
 
     def get_stats(self) -> dict[str, JsonValue]:
         """Get buffer statistics."""

@@ -78,7 +78,7 @@ async def test_a_later_buffer_does_not_load_the_events_another_buffer_holds() ->
 
     assert len(second.event_buffer) == 0
     assert len(first.event_buffer) == 3
-    assert len(redis.store) == 3
+    assert len([k for k in redis.store if k.startswith("agent_events:")]) == 3
 
 
 async def test_clear_buffer_deletes_only_its_own_persisted_keys() -> None:
@@ -92,7 +92,13 @@ async def test_clear_buffer_deletes_only_its_own_persisted_keys() -> None:
     await second.clear_buffer()
 
     assert _keys_of(redis, second) == []
-    assert sorted(redis.store) == first_keys
+    assert sorted(redis.store) == sorted(
+        [
+            *first_keys,
+            f"agent_alive:{first.instance_id}",
+            f"agent_alive:{second.instance_id}",
+        ]
+    )
 
 
 async def test_every_buffer_persists_under_its_own_instance_namespace() -> None:
@@ -105,6 +111,7 @@ async def test_every_buffer_persists_under_its_own_instance_namespace() -> None:
         k
         for buffer in (first, second)
         for k in (
+            f"agent_alive:{buffer.instance_id}",
             f"agent_events:{buffer.instance_id}:{next(iter(buffer._event_redis_keys.values()))}",
             f"agent_metrics:{buffer.instance_id}:{next(iter(buffer._metric_redis_keys.values()))}",
         )

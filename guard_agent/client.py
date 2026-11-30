@@ -182,6 +182,7 @@ class GuardAgentHandler(IngestMixin, LoopsMixin, AgentHandlerProtocol):
 
         await self.buffer.stop_auto_flush()
         await self._flush_for_stop()
+        await self.buffer.stop_liveness()
         await self.transport.close()
 
         self.logger.info("Guard Agent stopped")

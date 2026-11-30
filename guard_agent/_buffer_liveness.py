@@ -1,0 +1,183 @@
+import asyncio
+import math
+from collections import deque
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
+
+from guard_agent._buffer_redis import BufferRedisMixin
+from guard_agent.protocols import RedisHandlerProtocol
+
+T = TypeVar("T")
+
+LIVENESS_NAMESPACE = "agent_alive"
+LIVENESS_PERIODS_PER_TTL = 3
+
+
+class BufferLivenessMixin(BufferRedisMixin):
+    """Tells the other instances this one is alive, and adopts the dead ones' items.
+
+    A dedicated task refreshes ``agent_alive:<instance_id>`` every period, so a
+    flush that blocks (a slow send) never lets the key lapse. An instance with
+    persisted items and no liveness key is dead: the next start adopts them.
+    """
+
+    _LIVENESS_PERIOD_SECONDS = 10.0
+    _liveness_task: asyncio.Task[None] | None
+    _lapsed: bool
+    _recovery_lock: asyncio.Lock | None
+    _event_condition: asyncio.Condition | None
+    _metric_condition: asyncio.Condition | None
+
+    @property
+    def _liveness_ttl_seconds(self) -> int:
+        return math.ceil(LIVENESS_PERIODS_PER_TTL * self._LIVENESS_PERIOD_SECONDS)
+
+    def _get_recovery_lock(self) -> asyncio.Lock:
+        if self._recovery_lock is None:
+            self._recovery_lock = asyncio.Lock()
+        return self._recovery_lock
+
+    async def _write_liveness(self, redis_handler: RedisHandlerProtocol) -> None:
+        await redis_handler.set_key(
+            LIVENESS_NAMESPACE, self.instance_id, "1", ttl=self._liveness_ttl_seconds
+        )
+
+    async def start_liveness(self, redis_handler: RedisHandlerProtocol) -> None:
+        """Write the key before the handler is set (persisting starts with the
+        handler), then keep it fresh from its own task."""
+        try:
+            await self._write_liveness(redis_handler)
+        except Exception as e:
+            self.logger.warning(f"Failed to write the liveness key: {e}")
+        self.redis_handler = redis_handler
+        if self._liveness_task is None or self._liveness_task.done():
+            self._liveness_task = asyncio.create_task(
+                self._liveness_loop(), name=f"guard-agent-liveness-{self.instance_id}"
+            )
+
+    async def stop_liveness(self) -> None:
+        """Stop refreshing and delete the key; run it after the last flush and the
+        persist drain, so the items still unsent become adoptable only then."""
+        task, self._liveness_task = self._liveness_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self.redis_handler is None:
+            return
+        try:
+            await self.redis_handler.delete(LIVENESS_NAMESPACE, self.instance_id)
+        except Exception as e:
+            self.logger.warning(f"Failed to delete the liveness key: {e}")
+
+    async def _liveness_loop(self) -> None:
+        beats = 0
+        while True:
+            await asyncio.sleep(self._LIVENESS_PERIOD_SECONDS)
+            beats += 1
+            try:
+                await self._heartbeat()
+                if beats == LIVENESS_PERIODS_PER_TTL + 1:
+                    # One more sweep: an instance that died just before this one
+                    # started still held a live key then.
+                    await self._adopt_dead_instances()
+            except Exception as e:
+                self.logger.warning(f"Liveness heartbeat failed: {e}")
+
+    async def _heartbeat(self) -> None:
+        redis_handler = self._require_redis_handler()
+        if await redis_handler.get_key(LIVENESS_NAMESPACE, self.instance_id) is None:
+            self._lapsed = True
+        if self._lapsed:
+            await self._reclaim_if_lapsed()
+        else:
+            await self._write_liveness(redis_handler)
+
+    async def _adopt_dead_instances(self) -> None:
+        redis_handler = self._require_redis_handler()
+        try:
+            for instance_id in await self.list_persisted_instances():
+                if await redis_handler.get_key(LIVENESS_NAMESPACE, instance_id) is None:
+                    await self.recover_orphaned_instance(instance_id)
+        except Exception as e:
+            self.logger.warning(f"Failed to adopt the items of dead instances: {e}")
+
+    async def _reclaim_if_lapsed(self) -> None:
+        """After a lapse, re-own every held item before any flush sends it.
+
+        The key is rewritten first, so the fresh copies are protected. Each held
+        item's own key is then claimed with a delete: removed means still ours
+        (persist it again), nothing removed means another instance adopted it
+        (drop it here, that instance sends it). Callers check ``_lapsed`` first:
+        the flush path takes no lock while the key is held.
+        """
+        async with self._get_recovery_lock():
+            if not self._lapsed:
+                return
+            await self._write_liveness(self._require_redis_handler())
+            await self._reclaim_held(
+                self._get_event_condition(),
+                self.event_buffer,
+                self._event_redis_keys,
+                self._pending_event_persists,
+                self._event_namespace,
+                self._persist_event_to_redis,
+                self.confirm_event_redis_keys,
+            )
+            await self._reclaim_held(
+                self._get_metric_condition(),
+                self.metric_buffer,
+                self._metric_redis_keys,
+                self._pending_metric_persists,
+                self._metric_namespace,
+                self._persist_metric_to_redis,
+                self.confirm_metric_redis_keys,
+            )
+            self._lapsed = False
+
+    async def _reclaim_held(
+        self,
+        condition: asyncio.Condition,
+        buffer: "deque[T]",
+        keys: dict[int, str],
+        pending: dict[int, bool],
+        namespace: str,
+        persist: Callable[[T], Awaitable[str | None]],
+        confirm: Callable[[list[str]], Awaitable[None]],
+    ) -> None:
+        async with condition:
+            held = [(item, keys[id(item)]) for item in buffer if id(item) in keys]
+        lost: set[int] = set()
+        fresh: dict[int, str] = {}
+        for item, key in held:
+            if not await self._claim(namespace, key):
+                lost.add(id(item))
+            elif (fresh_key := await persist(item)) is not None:
+                fresh[id(item)] = fresh_key
+        async with condition:
+            self._settle_reclaim(
+                buffer, keys, pending, [i for i, _ in held], lost, fresh
+            )
+        # Items a flush took while the claims ran: their fresh copy is not needed.
+        await confirm(list(fresh.values()))
+
+    @staticmethod
+    def _settle_reclaim(
+        buffer: "deque[T]",
+        keys: dict[int, str],
+        pending: dict[int, bool],
+        held: list[T],
+        lost: set[int],
+        fresh: dict[int, str],
+    ) -> None:
+        """Drop the lost items, track the fresh keys of the ones still buffered."""
+        if lost:
+            kept = [item for item in buffer if id(item) not in lost]
+            buffer.clear()
+            buffer.extend(kept)
+        present = {id(item) for item in buffer}
+        for item in held:
+            keys.pop(id(item), None)
+            if id(item) in lost:
+                pending.pop(id(item), None)
+            elif id(item) in present and id(item) in fresh:
+                keys[id(item)] = fresh.pop(id(item))

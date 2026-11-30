@@ -174,6 +174,7 @@ class TestGuardAgentHandler:
         agent_config.sensitive_headers = ["authorization"]
         handler = GuardAgentHandler(agent_config)
         await handler.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         event = SecurityEvent(
             timestamp=datetime.now(timezone.utc),
             event_type="ip_banned",
@@ -199,6 +200,7 @@ class TestGuardAgentHandler:
         agent_config.sensitive_headers = ["authorization"]
         handler = GuardAgentHandler(agent_config)
         await handler.initialize_redis(mock_redis_handler)
+        mock_redis_handler.set_key.reset_mock()
         metric = SecurityMetric(
             timestamp=datetime.now(timezone.utc),
             metric_type="request_count",

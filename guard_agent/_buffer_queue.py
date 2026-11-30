@@ -4,6 +4,7 @@ from collections.abc import Callable, Coroutine
 from typing import TypeVar
 
 from guard_agent._buffer_lifecycle import BufferLifecycleMixin
+from guard_agent._buffer_liveness import BufferLivenessMixin
 from guard_agent._buffer_overflow import BLOCK_POLICY_POLL_INTERVAL, BufferOverflowMixin
 from guard_agent._buffer_redis import _PERSISTING
 from guard_agent.models import SecurityEvent, SecurityMetric
@@ -11,7 +12,7 @@ from guard_agent.models import SecurityEvent, SecurityMetric
 T = TypeVar("T")
 
 
-class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin):
+class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLivenessMixin):
     events_flushed: int
     metrics_flushed: int
     redis_persist_failures: int
@@ -148,6 +149,8 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin):
         """Flush events plus their Redis keys (one entry per event, "" when the
         event was never persisted to Redis); keys stay aligned with events so
         a failed send can requeue correctly with or without Redis configured."""
+        if self._lapsed:
+            await self._reclaim_if_lapsed()
         condition = self._get_event_condition()
         async with condition:
             events = list(self.event_buffer)
@@ -169,6 +172,8 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin):
         the metric was never persisted to Redis); keys stay aligned with
         metrics so a failed send can requeue correctly with or without Redis
         configured."""
+        if self._lapsed:
+            await self._reclaim_if_lapsed()
         condition = self._get_metric_condition()
         async with condition:
             metrics = list(self.metric_buffer)

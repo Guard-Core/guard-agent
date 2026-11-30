@@ -46,7 +46,7 @@ class FakeRedis:
 
     async def set_key(
         self, namespace: str, key: str, value: str, ttl: int | None = None
-    ) -> bool:
+    ) -> bool | None:
         await self._hook("set_key", namespace, key)
         full = f"{namespace}:{key}"
         self.store[full] = value

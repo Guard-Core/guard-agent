@@ -3,6 +3,7 @@ write that answers None, outage flags set at the first failure, and a failing
 to-confirm delete."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 
 import pytest
@@ -118,3 +119,49 @@ async def test_a_late_sweep_after_another_adopter_took_everything_restores_the_m
     await _owner_revives_and_everyone_sends(
         redis, owner, release_heartbeat, second, first
     )
+
+
+class SilentMarker(RenamingRedis):
+    """A backend whose set_key answers None, which the protocol allows."""
+
+    writes_the_marker = True
+
+    async def set_key(
+        self, namespace: str, key: str, value: str, ttl: int | None = None
+    ) -> bool | None:
+        if namespace != "agent_adopted":
+            return await super().set_key(namespace, key, value, ttl)
+        if self.writes_the_marker:
+            await super().set_key(namespace, key, value, ttl)
+        return None
+
+
+async def test_a_marker_write_that_answers_none_but_wrote_adopts(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    redis = SilentMarker()
+    owner, _release = await _stage_a_lapse(redis, buffers, monkeypatch)
+    adopter = _new(buffers)
+
+    await adopter.initialize_redis(redis)
+
+    assert len(adopter.event_buffer) == 3
+    assert redis.store[f"agent_adopted:{owner.instance_id}"] == adopter.instance_id
+
+
+async def test_a_marker_write_that_answers_none_and_wrote_nothing_adopts_nothing(
+    buffers: list[EventBuffer],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    redis = SilentMarker()
+    redis.writes_the_marker = False
+    owner, _release = await _stage_a_lapse(redis, buffers, monkeypatch)
+    adopter = _new(buffers)
+
+    with caplog.at_level(logging.WARNING, logger="guard_agent"):
+        await adopter.initialize_redis(redis)
+
+    assert len(adopter.event_buffer) == 0
+    assert redis.renames() == []
+    assert f"Skipping the adoption of instance {owner.instance_id}" in caplog.text

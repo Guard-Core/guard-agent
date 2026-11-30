@@ -259,7 +259,11 @@ class BufferRedisMixin:
             self.instance_id,
             ttl=_MARKER_TTL_SECONDS,
         )
-        if not written:
+        if written is False or (
+            written is None
+            and await redis_handler.get_key(ADOPTED_NAMESPACE, instance_id)
+            != self.instance_id
+        ):
             self.logger.warning(
                 f"Skipping the adoption of instance {instance_id}: its adoption "
                 f"marker could not be written"

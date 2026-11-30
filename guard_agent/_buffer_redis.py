@@ -55,6 +55,7 @@ class BufferRedisMixin:
     _pending_metric_persists: dict[int, bool]
     instance_id: str
     _rename_adoption: bool
+    _unconfirmed: "deque[tuple[str, str]]"
 
     @property
     def _event_namespace(self) -> str:
@@ -507,6 +508,7 @@ class BufferRedisMixin:
             try:
                 await self.redis_handler.delete(self._event_namespace, key)
             except Exception as e:
+                self._unconfirmed.append((self._event_namespace, key))
                 self.logger.warning(f"Failed to delete confirmed event key {key}: {e}")
 
     async def confirm_metric_redis_keys(self, keys: list[str]) -> None:
@@ -519,4 +521,15 @@ class BufferRedisMixin:
             try:
                 await self.redis_handler.delete(self._metric_namespace, key)
             except Exception as e:
+                self._unconfirmed.append((self._metric_namespace, key))
                 self.logger.warning(f"Failed to delete confirmed metric key {key}: {e}")
+
+    async def _delete_unconfirmed(self) -> None:
+        """Delete the keys of items already sent whose confirm failed (Redis was
+        unreachable), so a later adopter does not send them again. Stops at the
+        first failure and leaves the rest for the next time Redis answers."""
+        redis_handler = self._require_redis_handler()
+        while self._unconfirmed:
+            namespace, key = self._unconfirmed[0]
+            await redis_handler.delete(namespace, key)
+            self._unconfirmed.popleft()

@@ -33,6 +33,10 @@ class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
         self._liveness_ok_at: float | None = None
         self._sweep_task: asyncio.Task[None] | None = None
         self._rename_adoption = False
+        self._unconfirmed: deque[tuple[str, str]] = deque(
+            maxlen=10 * config.buffer_size
+        )
+        self._redis_down = False
         self._recovery_lock: asyncio.Lock | None = None
 
         self._flush_task: asyncio.Task[None] | None = None

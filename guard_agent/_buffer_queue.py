@@ -17,6 +17,7 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLiveness
     metrics_flushed: int
     redis_persist_failures: int
     _persist_overflow_logged: bool
+    _redis_down: bool
     _pending_event_persists: dict[int, bool]
     _pending_metric_persists: dict[int, bool]
 
@@ -164,6 +165,11 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLiveness
                 condition.notify_all()
         return events, keys
 
+    def _holds_for_outage(self, metric_id: int) -> bool:
+        """While Redis is unreachable a persisted metric stays buffered: metrics
+        carry no idempotency key, so sending one could count it twice."""
+        return self._redis_down and metric_id in self._metric_redis_keys
+
     async def flush_metrics_with_keys(
         self,
     ) -> tuple[list[SecurityMetric], list[str]]:
@@ -175,11 +181,15 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLiveness
         condition = self._get_metric_condition()
         async with condition:
             metrics = list(self.metric_buffer)
+            held = [m for m in metrics if self._holds_for_outage(id(m))]
+            held_ids = {id(m) for m in held}
+            metrics = [m for m in metrics if id(m) not in held_ids]
             for item in metrics:
                 if id(item) in self._pending_metric_persists:
                     self._pending_metric_persists[id(item)] = False
             keys = [self._metric_redis_keys.pop(id(metric), "") for metric in metrics]
             self.metric_buffer.clear()
+            self.metric_buffer.extend(held)
             self.metrics_flushed += len(metrics)
             self.last_flush_time = time.time()
             if metrics:

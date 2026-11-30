@@ -31,6 +31,7 @@ class BufferLivenessMixin(BufferRedisMixin):
     _sweep_task: asyncio.Task[None] | None
     _liveness_ok_at: float | None
     _lapsed: bool
+    _redis_down: bool
     _recovery_lock: asyncio.Lock | None
     _event_condition: asyncio.Condition | None
     _metric_condition: asyncio.Condition | None
@@ -56,7 +57,11 @@ class BufferLivenessMixin(BufferRedisMixin):
         """True once the last liveness write is old enough that the key may be
         about to lapse (TTL minus one period): another instance could adopt this
         one's items, so nothing is sent before they are re-claimed."""
-        if self.redis_handler is None or self._liveness_ok_at is None:
+        if (
+            self.redis_handler is None
+            or self._liveness_ok_at is None
+            or self._redis_down
+        ):
             return False
         grace = self._liveness_ttl_seconds - self._LIVENESS_PERIOD_SECONDS
         return self._clock() - self._liveness_ok_at >= grace
@@ -117,6 +122,7 @@ class BufferLivenessMixin(BufferRedisMixin):
             await self._reclaim_if_lapsed()
         else:
             await self._write_liveness(redis_handler)
+            await self._delete_unconfirmed()
 
     async def _adopt_dead_instances(self) -> None:
         redis_handler = self._require_redis_handler()
@@ -146,26 +152,46 @@ class BufferLivenessMixin(BufferRedisMixin):
             if not self._needs_reclaim():
                 return
             self._lapsed = True
-            await self._write_liveness(self._require_redis_handler())
-            await self._reclaim_held(
-                self._get_event_condition(),
-                self.event_buffer,
-                self._event_redis_keys,
-                self._pending_event_persists,
-                self._event_namespace,
-                self._persist_event_to_redis,
-                self.confirm_event_redis_keys,
-            )
-            await self._reclaim_held(
-                self._get_metric_condition(),
-                self.metric_buffer,
-                self._metric_redis_keys,
-                self._pending_metric_persists,
-                self._metric_namespace,
-                self._persist_metric_to_redis,
-                self.confirm_metric_redis_keys,
-            )
+            try:
+                await self._reclaim_all()
+            except Exception as e:
+                self._note_outage(e)
+                return
             self._lapsed = False
+            self._redis_down = False
+
+    def _note_outage(self, error: Exception) -> None:
+        """Redis cannot be reached for the re-claim: the flush goes on without it,
+        sending what no adopter can have (items with no key, and events, which the
+        SaaS deduplicates) and holding the persisted metrics until Redis answers."""
+        if not self._redis_down:
+            self.logger.warning(
+                f"Redis is unreachable for the re-claim: {error}; sending without "
+                f"it and holding persisted metrics until Redis answers"
+            )
+        self._redis_down = True
+
+    async def _reclaim_all(self) -> None:
+        await self._write_liveness(self._require_redis_handler())
+        await self._delete_unconfirmed()
+        await self._reclaim_held(
+            self._get_event_condition(),
+            self.event_buffer,
+            self._event_redis_keys,
+            self._pending_event_persists,
+            self._event_namespace,
+            self._persist_event_to_redis,
+            self.confirm_event_redis_keys,
+        )
+        await self._reclaim_held(
+            self._get_metric_condition(),
+            self.metric_buffer,
+            self._metric_redis_keys,
+            self._pending_metric_persists,
+            self._metric_namespace,
+            self._persist_metric_to_redis,
+            self.confirm_metric_redis_keys,
+        )
 
     def _may_have_expired(self, short_key: str) -> bool:
         """Whether an item persisted this long ago could have lost its key to the

@@ -23,8 +23,12 @@ from tests.test_buffer_restart_recovery import (
     FakeRedis,
     _crash,
     _deliver,
+    _event,
+    _fast_heartbeat,
+    _in_a_liveness_task,
     _new,
     _persisted_worker,
+    _reached,
 )
 
 REDIS_URL = os.environ["REDIS_URL"]
@@ -350,3 +354,81 @@ async def test_an_adopted_event_keeps_the_idempotency_key_it_was_persisted_with(
     adopted = sorted(str(e.idempotency_key) for e in restarted.event_buffer)
     assert adopted == persisted
     assert len(adopted) == 3
+
+
+async def test_a_sweep_held_past_three_periods_does_not_stop_the_heartbeat(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fast_heartbeat(monkeypatch)
+    redis = FakeRedis()
+    await _persisted_worker(redis, buffers, events=1)
+    sweep_started = asyncio.Event()
+    release_sweep = asyncio.Event()
+    beat = asyncio.Event()
+
+    async def hold_the_sweep(pattern: str, _key: str) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name().startswith("guard-agent-sweep"):
+            sweep_started.set()
+            await release_sweep.wait()
+
+    async def note_the_beat(namespace: str, key: str) -> None:
+        if namespace == "agent_alive" and _in_a_liveness_task():
+            beat.set()
+
+    redis.before["keys"] = hold_the_sweep
+    redis.before["set_key"] = note_the_beat
+    owner = _new(buffers)
+    await owner.initialize_redis(redis)
+
+    assert await _reached(sweep_started), "the sweep never ran as a task of its own"
+    for _ in range(4):
+        beat.clear()
+        assert await _reached(beat), "the heartbeat stopped while the sweep ran"
+        redis.now += 0.5
+
+    assert f"agent_alive:{owner.instance_id}" in redis.keys_of("agent_alive:")
+    release_sweep.set()
+
+
+class RefusesTheFirstWrite(FakeRedis):
+    """set_key answers False for the first liveness key it is given."""
+
+    refused = False
+
+    async def set_key(
+        self, namespace: str, key: str, value: str, ttl: int | None = None
+    ) -> bool:
+        if namespace == "agent_alive" and not self.refused:
+            self.refused = True
+            return False
+        return await super().set_key(namespace, key, value, ttl)
+
+
+@pytest.mark.parametrize("refusal", ["raises", "answers False"])
+async def test_a_failed_first_liveness_write_makes_the_first_flush_reclaim(
+    buffers: list[EventBuffer], refusal: str
+) -> None:
+    redis = FakeRedis() if refusal == "raises" else RefusesTheFirstWrite()
+    failed = False
+
+    async def fail_the_first_write(namespace: str, key: str) -> None:
+        nonlocal failed
+        if namespace == "agent_alive" and not failed:
+            failed = True
+            raise ConnectionError("redis is starting")
+
+    if refusal == "raises":
+        redis.before["set_key"] = fail_the_first_write
+    owner = _new(buffers)
+    await owner.initialize_redis(redis)
+    assert redis.keys_of("agent_alive:") == []
+    for index in range(2):
+        await owner.add_event(_event(f"e{index}"))
+    await owner.stop_auto_flush()
+
+    sent: list[str] = []
+    await _deliver(owner, sent)
+
+    assert sorted(sent) == ["e0", "e1"]
+    assert redis.keys_of("agent_alive:") == [f"agent_alive:{owner.instance_id}"]

@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 from guard_agent._buffer_redis import _OURS, BufferRedisMixin
+from guard_agent.exceptions import GuardAgentError
 from guard_agent.protocols import RedisHandlerProtocol
 
 T = TypeVar("T")
@@ -23,6 +24,7 @@ class BufferLivenessMixin(BufferRedisMixin):
 
     _LIVENESS_PERIOD_SECONDS = 10.0
     _liveness_task: asyncio.Task[None] | None
+    _sweep_task: asyncio.Task[None] | None
     _lapsed: bool
     _recovery_lock: asyncio.Lock | None
     _event_condition: asyncio.Condition | None
@@ -38,9 +40,11 @@ class BufferLivenessMixin(BufferRedisMixin):
         return self._recovery_lock
 
     async def _write_liveness(self, redis_handler: RedisHandlerProtocol) -> None:
-        await redis_handler.set_key(
+        written = await redis_handler.set_key(
             LIVENESS_NAMESPACE, self.instance_id, "1", ttl=self._liveness_ttl_seconds
         )
+        if written is False:
+            raise GuardAgentError("Redis refused the liveness key")
 
     async def start_liveness(self, redis_handler: RedisHandlerProtocol) -> None:
         """Write the key before the handler is set (persisting starts with the
@@ -48,6 +52,7 @@ class BufferLivenessMixin(BufferRedisMixin):
         try:
             await self._write_liveness(redis_handler)
         except Exception as e:
+            self._lapsed = True
             self.logger.warning(f"Failed to write the liveness key: {e}")
         self.redis_handler = redis_handler
         if self._liveness_task is None or self._liveness_task.done():
@@ -58,10 +63,12 @@ class BufferLivenessMixin(BufferRedisMixin):
     async def stop_liveness(self) -> None:
         """Stop refreshing and delete the key; run it after the last flush and the
         persist drain, so the items still unsent become adoptable only then."""
-        task, self._liveness_task = self._liveness_task, None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        tasks = [self._liveness_task, self._sweep_task]
+        self._liveness_task = self._sweep_task = None
+        for task in tasks:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if self.redis_handler is None:
             return
         try:
@@ -77,9 +84,13 @@ class BufferLivenessMixin(BufferRedisMixin):
             try:
                 await self._heartbeat()
                 if beats == LIVENESS_PERIODS_PER_TTL + 1:
-                    # One more sweep: an instance that died just before this one
-                    # started still held a live key then.
-                    await self._adopt_dead_instances()
+                    # One more sweep, a task of its own so a slow listing never
+                    # delays a heartbeat: an instance that died just before this
+                    # one started still held a live key then.
+                    self._sweep_task = asyncio.create_task(
+                        self._adopt_dead_instances(),
+                        name=f"guard-agent-sweep-{self.instance_id}",
+                    )
             except Exception as e:
                 self.logger.warning(f"Liveness heartbeat failed: {e}")
 

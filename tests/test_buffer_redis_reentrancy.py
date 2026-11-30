@@ -108,6 +108,8 @@ class GatedRedis(_RedisDouble):
     async def set_key(
         self, namespace: str, key: str, value: str, ttl: int | None = None
     ) -> bool | None:
+        if namespace == "agent_alive":
+            return True
         assert namespace.startswith(AGENT_NAMESPACE_PREFIXES)
         self.entered.set()
         await self.release.wait()

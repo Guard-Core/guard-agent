@@ -18,6 +18,7 @@ from tests.test_buffer_restart_recovery import (
     FakeRedis,
     _deliver,
     _event,
+    _in_a_liveness_task,
     _metric,
     _new,
     _noticed_the_lapse,
@@ -249,11 +250,21 @@ async def test_a_stale_marker_never_drops_what_redis_loses_later(
     assert first == []
 
     await owner.add_event(_event("y"))
+    rewritten = asyncio.Event()
+
+    async def note_a_rewrite_of_a_missing_key(namespace: str, key: str) -> None:
+        if (
+            namespace == "agent_alive"
+            and _in_a_liveness_task()
+            and f"agent_alive:{key}" not in redis.store
+        ):
+            rewritten.set()
+
+    redis.before["set_key"] = note_a_rewrite_of_a_missing_key
     for key in redis.keys_of(f"agent_events:{owner.instance_id}:"):
         redis.store.pop(key)
     await redis.delete("agent_alive", owner.instance_id)
-    noticed_again = await _noticed_the_lapse(redis)
-    assert await _reached(noticed_again)
+    assert await _reached(rewritten)
     second: list[str] = []
     await _deliver(owner, second)
 

@@ -170,8 +170,8 @@ class FlushMixin:
         if self.buffer.redis_handler is not None:
             self.logger.warning(
                 f"stop(): {events} events and {metrics} metrics are still unsent; "
-                f"they stay in Redis (instance {self.buffer.instance_id}) for "
-                f"recover_orphaned_instance() until their TTL"
+                f"they stay in Redis (instance {self.buffer.instance_id}) and the "
+                f"next start of an agent on this Redis recovers them, until their TTL"
             )
             return
         self.events_failed += events

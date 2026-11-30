@@ -203,6 +203,10 @@ async def test_unsent_events_stay_in_redis_and_are_not_counted_lost(
         stop_warnings = [r for r in caplog.records if "stop():" in r.getMessage()]
         assert len(stop_warnings) == 1
         assert "stay in Redis" in stop_warnings[0].getMessage()
+        assert (
+            "the next start of an agent on this Redis recovers"
+            in stop_warnings[0].getMessage()
+        )
         assert handler.events_failed == 0
         assert persisted > 0
         assert (

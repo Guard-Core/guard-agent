@@ -76,6 +76,33 @@ class FakeRedis:
         return sorted(k for k in self.store if self._alive(k) and k.startswith(prefix))
 
 
+class LoggingTransport:
+    """A transport that accepts everything and says so in the Redis log."""
+
+    def __init__(self, redis: FakeRedis) -> None:
+        self.redis = redis
+
+    async def initialize(self) -> None: ...
+
+    async def close(self) -> None:
+        self.redis.log.append("transport close")
+
+    async def send_events(self, events: list[SecurityEvent]) -> bool:
+        self.redis.log.append("send events")
+        return True
+
+    async def send_metrics(self, metrics: list[SecurityMetric]) -> bool:
+        return True
+
+
+def _liveness_tasks() -> list[asyncio.Task[object]]:
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name().startswith("guard-agent-liveness")
+    ]
+
+
 @pytest.fixture(autouse=True)
 def reset_singleton() -> Iterator[None]:
     GuardAgentHandler._instance = None
@@ -404,21 +431,8 @@ async def test_the_key_is_written_before_the_handler_and_deleted_after_the_last_
         if namespace == "agent_alive":
             handler_set_at_write.append(agent.buffer.redis_handler is not None)
 
-    class Transport:
-        async def initialize(self) -> None: ...
-
-        async def close(self) -> None:
-            redis.log.append("transport close")
-
-        async def send_events(self, events: list[SecurityEvent]) -> bool:
-            redis.log.append("send events")
-            return True
-
-        async def send_metrics(self, metrics: list[SecurityMetric]) -> bool:
-            return True
-
     redis.before["set_key"] = note_the_handler
-    agent.__dict__["transport"] = Transport()
+    agent.__dict__["transport"] = LoggingTransport(redis)
     await agent.initialize_redis(redis)
     await agent.start()
     await agent.buffer.add_event(_event("last"))
@@ -628,26 +642,26 @@ async def test_a_second_initialize_keeps_the_one_liveness_task(
     buffer = _new(buffers)
 
     await buffer.initialize_redis(redis)
-    task = buffer._liveness_task
     await buffer.initialize_redis(redis)
 
-    assert task is not None
-    assert buffer._liveness_task is task
+    assert len(_liveness_tasks()) == 1
 
 
 async def test_a_delete_of_the_liveness_key_that_fails_does_not_stop_the_stop(
-    buffers: list[EventBuffer], caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     redis = FakeRedis()
-    buffer = _new(buffers)
-    await buffer.initialize_redis(redis)
+    agent = GuardAgentHandler(AgentConfig(api_key="k1234567890abc"))
+    agent.__dict__["transport"] = LoggingTransport(redis)
+    await agent.initialize_redis(redis)
     redis.raise_after_delete = "agent_alive"
 
     with caplog.at_level(logging.WARNING, logger="guard_agent"):
-        await buffer.stop_liveness()
+        await agent.stop()
 
     assert "Failed to delete the liveness key" in caplog.text
-    assert buffer._liveness_task is None
+    assert "transport close" in redis.log
+    assert _liveness_tasks() == []
 
 
 async def test_a_heartbeat_that_fails_is_logged_and_the_next_one_runs(

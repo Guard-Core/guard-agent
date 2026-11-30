@@ -12,7 +12,6 @@ import os
 import time
 import uuid
 from collections.abc import AsyncIterator
-from types import TracebackType
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -88,12 +87,7 @@ class StubScope:
     async def __aenter__(self) -> StubClient:
         return StubClient(self.redis)
 
-    async def __aexit__(
-        self,
-        kind: type[BaseException] | None,
-        error: BaseException | None,
-        trace: TracebackType | None,
-    ) -> None:
+    async def __aexit__(self, *details: object) -> None:
         return None
 
 

@@ -93,8 +93,8 @@ async def test_a_cancel_in_settle_after_an_accepted_post_still_counts() -> None:
     redis = _CancelsOnTheLastKey()
     await host.buffer.initialize_redis(redis)
     await _fill(host, [_event("a"), _event("b")])
-    assert len(redis.store) == 2
-    redis.last = list(redis.store)[-1]
+    assert len(redis.persisted) == 2
+    redis.last = list(redis.persisted)[-1]
     # The whole batch is too large, so it splits; "a" is accepted and "b" is too
     # large alone, so it is dropped after the last POST.
     codes = iter([413, 200, 413])
@@ -108,12 +108,13 @@ async def test_a_cancel_in_settle_after_an_accepted_post_still_counts() -> None:
         await redis.flush
     except asyncio.CancelledError:
         pass
+    await host.buffer.stop_liveness()
     await asyncio.gather(
         *(t for t in asyncio.all_tasks() if t is not asyncio.current_task())
     )
 
     assert (host.events_sent, host.events_failed) == (1, 1)
-    assert len(redis.store) == 0
+    assert len(redis.persisted) == 0
 
 
 async def test_server_drops_above_the_sent_never_make_sent_negative() -> None:
@@ -168,7 +169,7 @@ async def test_an_accepted_413_half_is_counted_and_confirmed_before_the_next_pos
         await host._flush_events()
 
     assert (host.events_sent, host.events_failed) == (1, 0)
-    assert len(redis.store) == 1
+    assert len(redis.persisted) == 1
     assert len(host.buffer.event_buffer) == 1
 
 
@@ -184,13 +185,14 @@ async def test_a_cancel_in_the_last_confirm_leaves_the_failure_state_reset() -> 
 
     with pytest.raises(asyncio.CancelledError):
         await redis.flush
+    await host.buffer.stop_liveness()
     await asyncio.gather(
         *(t for t in asyncio.all_tasks() if t is not asyncio.current_task())
     )
 
     assert host.events_sent == 1
     assert (host._events_failure_streak, host._events_retry_after) == (0, 0.0)
-    assert len(redis.store) == 0
+    assert len(redis.persisted) == 0
 
 
 async def test_a_send_spawned_during_a_flush_is_not_counted_as_the_flushs() -> None:

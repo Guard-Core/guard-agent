@@ -296,6 +296,7 @@ async def _stage_a_lapse(
     redis: FakeRedis,
     buffers: list[EventBuffer],
     monkeypatch: pytest.MonkeyPatch,
+    metrics: int = 0,
 ) -> tuple[EventBuffer, asyncio.Event]:
     """An owner with 3 persisted events whose key is deleted by hand and whose
     heartbeat is parked at its read of that key until the test lets it go."""
@@ -307,7 +308,7 @@ async def _stage_a_lapse(
             await release_heartbeat.wait()
 
     redis.before["get_key"] = park_the_heartbeat
-    owner = await _persisted_worker(redis, buffers, events=3)
+    owner = await _persisted_worker(redis, buffers, events=3, metrics=metrics)
     await redis.delete("agent_alive", owner.instance_id)
     return owner, release_heartbeat
 
@@ -359,10 +360,12 @@ async def test_a_flush_during_a_lapse_waits_for_the_reclaim(
     buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     redis = FakeRedis()
-    owner, release_heartbeat = await _stage_a_lapse(redis, buffers, monkeypatch)
+    owner, release_heartbeat = await _stage_a_lapse(
+        redis, buffers, monkeypatch, metrics=2
+    )
     adopter = _new(buffers)
     await adopter.initialize_redis(redis)
-    assert len(adopter.event_buffer) == 3
+    assert (len(adopter.event_buffer), len(adopter.metric_buffer)) == (3, 2)
 
     in_reclaim = asyncio.Event()
     release_reclaim = asyncio.Event()
@@ -376,15 +379,18 @@ async def test_a_flush_during_a_lapse_waits_for_the_reclaim(
     release_heartbeat.set()
     assert await _reached(in_reclaim), "the owner never noticed the lapse"
 
-    flush = asyncio.create_task(owner.flush_events_with_keys())
+    event_flush = asyncio.create_task(owner.flush_events_with_keys())
+    metric_flush = asyncio.create_task(owner.flush_metrics_with_keys())
     release_reclaim.set()
-    events, _ = await flush
+    events, _ = await event_flush
+    metrics, _ = await metric_flush
 
-    assert events == []
-    assert len(owner.event_buffer) == 0
+    assert (events, metrics) == ([], [])
+    assert (len(owner.event_buffer), len(owner.metric_buffer)) == (0, 0)
     sent: list[str] = []
     await _deliver(adopter, sent)
     assert sorted(sent) == ["e0", "e1", "e2"]
+    assert len(adopter.metric_buffer) == 2
 
 
 async def test_the_key_is_written_before_the_handler_and_deleted_after_the_last_flush(
@@ -597,16 +603,19 @@ async def test_a_metric_another_adopter_claimed_first_is_not_adopted(
     redis = FakeRedis()
     await _persisted_worker(redis, buffers, events=1, metrics=1)
     await _crash(redis)
+    raced: list[str] = []
 
     async def another_adopter_wins(namespace: str, key: str) -> None:
         for source in redis.keys_of("agent_"):
             if source.endswith(f":{key}") and source.rsplit(":", 1)[0] != namespace:
                 redis.store.pop(source)
+                raced.append(source)
 
     redis.before["set_key"] = another_adopter_wins
     restarted = _new(buffers)
     await restarted.initialize_redis(redis)
 
+    assert len(raced) == 2
     assert (len(restarted.event_buffer), len(restarted.metric_buffer)) == (0, 0)
     assert redis.keys_of(f"agent_events:{restarted.instance_id}:") == []
     assert redis.keys_of(f"agent_metrics:{restarted.instance_id}:") == []

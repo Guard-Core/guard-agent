@@ -3,7 +3,7 @@ import gzip
 import json
 import logging
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import ClassVar, Generic, NoReturn, TypeVar
@@ -64,6 +64,12 @@ FLUSH_DROPS: ContextVar[OwnedByTask[dict[str, int]] | None] = ContextVar(
 # POST returns so a later half's cancellation cannot make them be replayed.
 FLUSH_ACCEPTED: ContextVar[OwnedByTask[list] | None] = ContextVar(
     "guard_agent_flush_accepted", default=None
+)
+# Whether the running flush's owner is past its local liveness deadline: its
+# Redis items may be adopted by another instance, so a keyed batch is requeued
+# instead of retried (the next flush re-claims them before it sends).
+FLUSH_PAST_DEADLINE: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "guard_agent_flush_past_deadline", default=None
 )
 _AUTH_REJECTION_LOG_WINDOW_SECONDS = 300.0
 

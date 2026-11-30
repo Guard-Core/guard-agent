@@ -1,5 +1,6 @@
 import asyncio
 import math
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
@@ -23,8 +24,10 @@ class BufferLivenessMixin(BufferRedisMixin):
     """
 
     _LIVENESS_PERIOD_SECONDS = 10.0
+    _clock = staticmethod(time.monotonic)
     _liveness_task: asyncio.Task[None] | None
     _sweep_task: asyncio.Task[None] | None
+    _liveness_ok_at: float | None
     _lapsed: bool
     _recovery_lock: asyncio.Lock | None
     _event_condition: asyncio.Condition | None
@@ -45,6 +48,16 @@ class BufferLivenessMixin(BufferRedisMixin):
         )
         if written is False:
             raise GuardAgentError("Redis refused the liveness key")
+        self._liveness_ok_at = self._clock()
+
+    def past_liveness_deadline(self) -> bool:
+        """True once the last liveness write is old enough that the key may be
+        about to lapse (TTL minus one period): another instance could adopt this
+        one's items, so nothing is sent before they are re-claimed."""
+        if self.redis_handler is None or self._liveness_ok_at is None:
+            return False
+        grace = self._liveness_ttl_seconds - self._LIVENESS_PERIOD_SECONDS
+        return self._clock() - self._liveness_ok_at >= grace
 
     async def start_liveness(self, redis_handler: RedisHandlerProtocol) -> None:
         """Write the key before the handler is set (persisting starts with the
@@ -112,18 +125,25 @@ class BufferLivenessMixin(BufferRedisMixin):
         except Exception as e:
             self.logger.warning(f"Failed to adopt the items of dead instances: {e}")
 
+    def _needs_reclaim(self) -> bool:
+        return self._lapsed or self.past_liveness_deadline()
+
     async def _reclaim_if_lapsed(self) -> None:
-        """After a lapse, re-own every held item before any flush sends it.
+        """After a lapse, or past the local deadline, re-own every held item
+        before any flush sends it.
 
         The key is rewritten first, so the fresh copies are protected. Each held
         item's own key is then claimed with a delete: removed means still ours
         (persist it again), nothing removed means another instance adopted it
-        (drop it here, that instance sends it). Callers check ``_lapsed`` first:
-        the flush path takes no lock while the key is held.
+        (drop it here, that instance sends it). The flush path takes no lock while
+        the key is held.
         """
+        if not self._needs_reclaim():
+            return
         async with self._get_recovery_lock():
-            if not self._lapsed:
+            if not self._needs_reclaim():
                 return
+            self._lapsed = True
             await self._write_liveness(self._require_redis_handler())
             await self._reclaim_held(
                 self._get_event_condition(),

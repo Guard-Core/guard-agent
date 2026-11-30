@@ -6,6 +6,7 @@ from typing import TypeVar
 
 from guard_agent._json_types import JsonValue
 from guard_agent._transport_dispatch import (
+    FLUSH_PAST_DEADLINE,
     NOTHING_POSTED,
     ETaggedResponse,
     NotModifiedResponse,
@@ -430,6 +431,9 @@ class TransportSendMixin(TransportDispatchMixin):
             self._prepared_encrypted_posts[id(data)] = prepared
         try:
             for attempt in range(self._post_retry_attempts() + 1):
+                past_deadline = FLUSH_PAST_DEADLINE.get()
+                if attempt and past_deadline is not None and past_deadline():
+                    return False
                 outcome = await self._attempt_send_once(
                     endpoint, data, data_type, limiter, attempt
                 )

@@ -30,6 +30,7 @@ class EventBuffer(BufferQueueMixin, BufferLivenessMixin, BufferProtocol):
         self.instance_id = uuid.uuid4().hex[:16]
         self._liveness_task: asyncio.Task[None] | None = None
         self._lapsed = False
+        self._liveness_ok_at: float | None = None
         self._sweep_task: asyncio.Task[None] | None = None
         self._rename_adoption = False
         self._recovery_lock: asyncio.Lock | None = None

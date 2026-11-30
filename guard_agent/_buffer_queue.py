@@ -149,8 +149,7 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLiveness
         """Flush events plus their Redis keys (one entry per event, "" when the
         event was never persisted to Redis); keys stay aligned with events so
         a failed send can requeue correctly with or without Redis configured."""
-        if self._lapsed:
-            await self._reclaim_if_lapsed()
+        await self._reclaim_if_lapsed()
         condition = self._get_event_condition()
         async with condition:
             events = list(self.event_buffer)
@@ -172,8 +171,7 @@ class BufferQueueMixin(BufferOverflowMixin, BufferLifecycleMixin, BufferLiveness
         the metric was never persisted to Redis); keys stay aligned with
         metrics so a failed send can requeue correctly with or without Redis
         configured."""
-        if self._lapsed:
-            await self._reclaim_if_lapsed()
+        await self._reclaim_if_lapsed()
         condition = self._get_metric_condition()
         async with condition:
             metrics = list(self.metric_buffer)

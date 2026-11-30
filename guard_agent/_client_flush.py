@@ -4,7 +4,12 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from guard_agent._transport_dispatch import FLUSH_ACCEPTED, FLUSH_DROPS, OwnedByTask
+from guard_agent._transport_dispatch import (
+    FLUSH_ACCEPTED,
+    FLUSH_DROPS,
+    FLUSH_PAST_DEADLINE,
+    OwnedByTask,
+)
 from guard_agent._transport_lifecycle import TransportLifecycleMixin
 from guard_agent._transport_send import TransportSendMixin
 from guard_agent.buffer import EventBuffer
@@ -93,6 +98,11 @@ def _queued_counts(buffer: object) -> tuple[int, int]:
     if not isinstance(buffer, EventBuffer):
         return 0, 0
     return len(buffer.event_buffer), len(buffer.metric_buffer)
+
+
+def _past_deadline(buffer: object) -> Callable[[], bool] | None:
+    """The real buffer's local liveness deadline check; a stand-in has none."""
+    return buffer.past_liveness_deadline if isinstance(buffer, EventBuffer) else None
 
 
 class FlushTransport(Protocol):
@@ -309,6 +319,7 @@ class FlushMixin:
         if isinstance(self.transport, TransportSendMixin):
             token = FLUSH_DROPS.set(OwnedByTask(held.drops))
             accepted_token = FLUSH_ACCEPTED.set(OwnedByTask(held.accepted))
+            deadline_token = FLUSH_PAST_DEADLINE.set(_past_deadline(self.buffer))
             try:
                 return await self.transport._send_events_reporting_drops(
                     held.items, held.dropped, settle
@@ -316,6 +327,7 @@ class FlushMixin:
             finally:
                 FLUSH_DROPS.reset(token)
                 FLUSH_ACCEPTED.reset(accepted_token)
+                FLUSH_PAST_DEADLINE.reset(deadline_token)
         return bool(await self.transport.send_events(held.items))
 
     async def _send_metrics_reporting_drops(
@@ -325,6 +337,7 @@ class FlushMixin:
         if isinstance(self.transport, TransportSendMixin):
             token = FLUSH_DROPS.set(OwnedByTask(held.drops))
             accepted_token = FLUSH_ACCEPTED.set(OwnedByTask(held.accepted))
+            deadline_token = FLUSH_PAST_DEADLINE.set(_past_deadline(self.buffer))
             try:
                 return await self.transport._send_metrics_reporting_drops(
                     held.items, held.dropped, settle
@@ -332,6 +345,7 @@ class FlushMixin:
             finally:
                 FLUSH_DROPS.reset(token)
                 FLUSH_ACCEPTED.reset(accepted_token)
+                FLUSH_PAST_DEADLINE.reset(deadline_token)
         return bool(await self.transport.send_metrics(held.items))
 
     def _take_dropped_events(self, held: _Held) -> list[str]:

@@ -12,6 +12,7 @@ import uuid
 from collections.abc import AsyncIterator
 from types import TracebackType
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from guard_core.handlers.redis_handler import RedisManager
@@ -19,6 +20,8 @@ from guard_core.models import SecurityConfig
 from redis.asyncio import Redis
 
 from guard_agent.buffer import EventBuffer
+from guard_agent.models import AgentConfig
+from guard_agent.transport import HTTPTransport
 from tests.test_buffer_restart_recovery import (
     FakeRedis,
     _crash,
@@ -30,6 +33,7 @@ from tests.test_buffer_restart_recovery import (
     _persisted_worker,
     _reached,
 )
+from tests.test_transport_poison_event import _Host
 
 REDIS_URL = os.environ["REDIS_URL"]
 
@@ -432,3 +436,105 @@ async def test_a_failed_first_liveness_write_makes_the_first_flush_reclaim(
 
     assert sorted(sent) == ["e0", "e1"]
     assert redis.keys_of("agent_alive:") == [f"agent_alive:{owner.instance_id}"]
+
+
+def _answer(code: int) -> AsyncMock:
+    response = AsyncMock()
+    response.status_code = code
+    response.json = MagicMock(return_value={"success": True})
+    response.text = "x"
+    response.headers = {}
+    response.url = "u"
+    return response
+
+
+async def _owner_host(
+    redis: FakeRedis, buffers: list[EventBuffer], now: list[float]
+) -> tuple[_Host, AsyncMock]:
+    config = AgentConfig(
+        api_key="x-api-key-1",
+        endpoint="https://example.com",
+        retry_attempts=2,
+        backoff_factor=0.001,
+    )
+    client = AsyncMock()
+    client.is_closed = False
+    transport = HTTPTransport(config)
+    transport._client = client
+    host = _Host(config, transport)
+    buffers.append(host.buffer)
+    await host.buffer.initialize_redis(redis)
+    for index in range(2):
+        await host.buffer.add_event(_event(f"e{index}"))
+    await host.buffer.stop_auto_flush()
+    return host, client
+
+
+def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1000.0]
+    monkeypatch.setattr(
+        EventBuffer, "_clock", staticmethod(lambda: now[0]), raising=False
+    )
+    return now
+
+
+async def test_an_owner_past_its_deadline_requeues_instead_of_retrying_and_reclaims(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _fake_clock(monkeypatch)
+    redis = FakeRedis()
+    host, client = await _owner_host(redis, buffers, now)
+    posts: list[int] = []
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        redis.log.append("post")
+        posts.append(1)
+        if len(posts) == 1:
+            now[0] += 25.0
+            return _answer(500)
+        return _answer(200)
+
+    client.post = post
+
+    await host._flush_events()
+
+    assert posts == [1]
+    assert len(host.buffer.event_buffer) == 2
+    host._events_retry_after = 0.0
+    await host._flush_events()
+
+    assert len(posts) == 2
+    assert redis.log.index("post") < len(redis.log) - 1
+    second_post = [i for i, line in enumerate(redis.log) if line == "post"][1]
+    rewrite = max(
+        i for i, line in enumerate(redis.log) if line.startswith("set_key agent_alive")
+    )
+    assert rewrite < second_post
+    assert host.events_sent == 2
+
+
+async def test_a_flush_past_the_deadline_reclaims_before_it_sends(
+    buffers: list[EventBuffer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _fake_clock(monkeypatch)
+    redis = FakeRedis()
+    host, client = await _owner_host(redis, buffers, now)
+
+    async def post(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        redis.log.append("post")
+        return _answer(200)
+
+    client.post = post
+    now[0] += 25.0
+    rewrites = len(
+        [line for line in redis.log if line.startswith("set_key agent_alive")]
+    )
+
+    await host._flush_events()
+
+    after = [line for line in redis.log if line.startswith("set_key agent_alive")]
+    assert len(after) == rewrites + 1
+    assert redis.log.index("post") > redis.log.index(
+        [line for line in redis.log if line.startswith("set_key agent_alive")][-1]
+    )
+    assert host.events_sent == 2
